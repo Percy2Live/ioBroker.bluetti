@@ -17,6 +17,7 @@ Voraussetzungen: Node ≥ 22, npm, git.
 ```
 ./project check    # Prüfung vor jeder Abgabe
 ./project smoke    # Build + Integrationstest
+./project health [<version>]   # Lesender Health-Check von bluetti.0 (siehe unten)
 ```
 
 `./project check` führt in dieser Reihenfolge aus; der erste rote Schritt beendet
@@ -36,6 +37,55 @@ mit dessen Exit-Code und der Zeile `check: FAIL <schritt>`, Erfolg endet mit `ch
 3. `npm run test:integration` (startet den echten Adapter im Test-Controller, ohne Cloud-Zugang)
 
 Ohne oder mit unbekanntem Unterbefehl gibt `./project` die Usage auf stderr aus (Exit 2).
+
+## health
+```
+./project health [<version>]
+```
+
+Prüft die Instanz `bluetti.0` ausschließlich lesend (`GET /get/<id>` der ioBroker
+Simple API, Timeout 10 s je Abruf). Ohne `<version>` (Format `MAJOR.MINOR.PATCH`)
+gilt `current` aus der Zustandsdatei. Je Bedingung eine Zeile `ok|FAIL <name>: <ist> (soll <soll>)`,
+zuletzt `health: ok` bzw. `health: FAIL`. Exit 0 grün, 1 rot (auch bei nicht erreichbarer
+API, HTTP ≠ 200, Timeout oder ungültigem JSON, mit Grund), 2 Konfigurations-/Aufruffehler.
+
+Grün nur, wenn alle drei gelten:
+
+1. `system.adapter.bluetti.0.alive` ist `true`.
+2. `common.installedVersion` von `system.adapter.bluetti.0` ist die erwartete Version.
+3. Die Poll-Schleife läuft: `jetzt − bluetti.0.info.connection.ts < 2 × max(native.pollInterval, 900 s)`
+   (`pollInterval` fehlt → 300 s). 900 s ist das Backoff-Maximum des Adapters
+   (`DEFAULT_MAX_BACKOFF_MS`); die Schleife kann nach einem Fehler stehen bleiben, deshalb zählt
+   der Zeitstempel, nicht nur `alive`.
+
+Telemetrie-Regel: Ist `baseline.telemetryFresh` in der Zustandsdatei `true` und liegt
+`deployed_at` mindestens 15 min (Beobachtungsfenster) zurück, muss
+`bluetti.0.health.telemetryFresh` `true` sein, sonst rot. Sonst wird der Wert nur als
+`info telemetryFresh: <val>` gemeldet. Von der Instanz wird nie mehr ausgegeben als diese Felder.
+
+Betreiberdatei (außerhalb des Repos, keine IP und keine Zugangsdaten im Repo): Pfad aus
+`BLUETTI_OPS_ENV`, Default `~/.config/iobroker-bluetti/ops.env`. Format `KEY=VALUE` je Zeile,
+`#`-Kommentare und Leerzeilen werden ignoriert.
+
+```
+IOB_HOST=<host>
+IOB_SIMPLE_API_PORT=<port>
+IOB_ADMIN_PORT=<port>
+IOB_HOST_OBJECT=<system.host.…>
+IOB_SECRET_FILE=<pfad>
+BLUETTI_STATE_FILE=<pfad>
+```
+
+`health` braucht `IOB_HOST`, `IOB_SIMPLE_API_PORT` und `BLUETTI_STATE_FILE`; die übrigen
+Schlüssel sind für `deploy`/`rollback`. Fehlt die Datei oder ein Pflichtschlüssel, endet
+`health` mit Exit 2 und nennt Datei bzw. Schlüssel.
+
+Zustandsdatei (`BLUETTI_STATE_FILE`, JSON, schreibt später `deploy`; `health` liest nur,
+eine fehlende Datei ist kein Fehler):
+
+```
+{"current": "<x.y.z>", "previous": "<x.y.z>", "deployed_at": "<ISO-UTC>", "baseline": {"telemetryFresh": true, "at": "<ISO-UTC>"}}
+```
 
 ## Workflow
 Jeder autonome Lauf arbeitet in einem frischen Clone (z. B. `mktemp -d` unter
