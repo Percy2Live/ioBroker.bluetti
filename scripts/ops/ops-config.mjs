@@ -1,7 +1,7 @@
 // Betreiberdatei (KEY=VALUE, außerhalb des Repos) und Zustandsdatei (JSON) lesen.
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export class ConfigError extends Error {}
 
@@ -58,4 +58,12 @@ export function loadState(path) {
 	} catch {
 		throw new ConfigError(`Zustandsdatei enthält kein gültiges JSON-Objekt: ${path}`);
 	}
+}
+
+// Atomar (Temp-Datei + rename), Modus 600; legt das Verzeichnis bei Bedarf an.
+export function saveState(path, state) {
+	mkdirSync(dirname(path), { recursive: true });
+	const tmp = `${path}.${process.pid}.tmp`;
+	writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+	renameSync(tmp, path);
 }

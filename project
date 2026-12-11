@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Projekt-Einstieg: ./project check | ./project smoke | ./project health [<version>]
+# Projekt-Einstieg: ./project check | smoke | health [<version>] | deploy <version> | rollback | admin-probe
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 usage() {
-  echo "Usage: ./project <check|smoke|health [<version>]>" >&2
+  echo "Usage: ./project <check|smoke|health [<version>]|deploy <version>|rollback|admin-probe>" >&2
   exit 2
 }
 
@@ -48,9 +48,16 @@ cmd_health() {
   exec node scripts/ops/health.mjs "$@"
 }
 
+# deploy, rollback, admin-probe: Das Admin-Zertifikat der Instanz ist selbstsigniert und abgelaufen
+# (lautet auf "iobroker"), deshalb gilt NODE_TLS_REJECT_UNAUTHORIZED=0 nur hier, nie für check/smoke/health.
+cmd_ops() {
+  exec env NODE_TLS_REJECT_UNAUTHORIZED=0 node scripts/ops/deploy.mjs "$@"
+}
+
 case "${1:-}" in
   check) cmd_check ;;
   smoke) cmd_smoke ;;
   health) cmd_health "$@" ;;
+  deploy|rollback|admin-probe) cmd_ops "$@" ;;
   *) usage ;;
 esac
