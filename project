@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Projekt-Einstieg: ./project check | ./project smoke
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+usage() {
+  echo "Usage: ./project <check|smoke>" >&2
+  exit 2
+}
+
+# run <befehl> <schritt> <kommando...>: Schritt ausführen, bei Fehler mit dessen Exit-Code beenden.
+run() {
+  local cmd="$1" step="$2"
+  shift 2
+  echo "== ${cmd}: ${step}"
+  local rc=0
+  "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "${cmd}: FAIL ${step}"
+    exit "$rc"
+  fi
+}
+
+cmd_check() {
+  run check "npm ci" npm ci
+  run check "npm run check" npm run check
+  run check "npm run lint" npm run lint
+  run check "npm test" npm test
+  # Node 22 behandelt ein Verzeichnis-Argument als Modul; die Glob-Form findet die Tests.
+  run check "node --test scripts/ops/" node --test scripts/ops/*.test.mjs
+  run check "node scripts/ops/secret-scan.mjs" node scripts/ops/secret-scan.mjs
+  echo "check: ok"
+}
+
+cmd_smoke() {
+  if [ ! -d node_modules ]; then
+    run smoke "npm ci" npm ci
+  fi
+  run smoke "npm run build" npm run build
+  run smoke "npm run test:integration" npm run test:integration
+  echo "smoke: ok"
+}
+
+case "${1:-}" in
+  check) cmd_check ;;
+  smoke) cmd_smoke ;;
+  *) usage ;;
+esac
