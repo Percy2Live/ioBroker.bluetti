@@ -168,6 +168,16 @@ main ist protected: PR-Pflicht, Required Checks `check-and-lint`,
 - `gate-audit` gilt für bluetti nicht, weil Bot-PRs (Dependabot, ioBroker-Bot) ohne
   Gate-Notiz über die Protection mergen.
 
+## Auto-Merge für Dependabot
+Der Workflow `.github/workflows/automerge-dependabot.yml` ist der einzige Auto-Merge-Weg. Er läuft
+auf `pull_request`, nur für `dependabot[bot]`, und mergt per Squash, sobald die Checks grün sind.
+Die Regeln stehen in `.github/auto-merge.yml`: `production` bis `semver:patch`, `development` und
+`package-lock` bis `semver:minor`. Major-Updates werden nie automatisch gemergt.
+`scripts/ops/auto-merge-policy.test.mjs` (Teil von `./project check`) hält diese Regeln fest und
+schlägt fehl, sobald eine Workflow-Datei den Base-Kontext-Trigger nutzt (Issue #189).
+Stoppschalter bei einem Fehl-Merge: `gh workflow disable "Auto-Merge Dependabot PRs"`, danach ein
+Revert-PR über das Gate.
+
 ## Deploy und Rollback
 - Beobachtungsfenster nach Deploy: 15 min.
 - Snapshot-Regel: Ändert eine Änderung `native`, `instanceObjects` oder `objects` in
