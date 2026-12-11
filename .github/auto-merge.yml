@@ -1,6 +1,11 @@
-# Auto-merge configuration
-# Dependabot PRs are auto-merged once CI passes
-minActors:
-  - dependabot[bot]
-mergeMethod: squash
-deleteBranchAfterMerge: true
+# Auto-merge rules for Dependabot PRs (schema of iobroker-bot-orga/action-automerge-dependabot)
+# Major updates are never merged automatically.
+- match:
+    dependency_type: production
+    update_type: "semver:patch"
+- match:
+    dependency_type: development
+    update_type: "semver:minor"
+- match:
+    dependency_type: package-lock
+    update_type: "semver:minor"
