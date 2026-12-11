@@ -18,6 +18,9 @@ Voraussetzungen: Node ≥ 22, npm, git.
 ./project check    # Prüfung vor jeder Abgabe
 ./project smoke    # Build + Integrationstest
 ./project health [<version>]   # Lesender Health-Check von bluetti.0 (siehe unten)
+./project deploy <version>     # Veröffentlichte npm-Version auf bluetti.0 ausrollen (siehe unten)
+./project rollback             # Gemerkte vorherige Version ausrollen
+./project admin-probe          # Admin-Weg lesend prüfen
 ```
 
 `./project check` führt in dieser Reihenfolge aus; der erste rote Schritt beendet
@@ -80,12 +83,58 @@ BLUETTI_STATE_FILE=<pfad>
 Schlüssel sind für `deploy`/`rollback`. Fehlt die Datei oder ein Pflichtschlüssel, endet
 `health` mit Exit 2 und nennt Datei bzw. Schlüssel.
 
-Zustandsdatei (`BLUETTI_STATE_FILE`, JSON, schreibt später `deploy`; `health` liest nur,
+Zustandsdatei (`BLUETTI_STATE_FILE`, JSON, schreiben `deploy` und `rollback`; `health` liest nur,
 eine fehlende Datei ist kein Fehler):
 
 ```
-{"current": "<x.y.z>", "previous": "<x.y.z>", "deployed_at": "<ISO-UTC>", "baseline": {"telemetryFresh": true, "at": "<ISO-UTC>"}}
+{"current": "<x.y.z>", "previous": "<x.y.z>", "deployed_at": "<ISO-UTC>|null", "baseline": {"telemetryFresh": true, "at": "<ISO-UTC>"}, "last_action": {"kind": "deploy|rollback", "target": "<x.y.z>", "at": "<ISO-UTC>", "result": "running|ok|rolled_back|failed"}}
 ```
+
+## deploy, rollback, admin-probe
+```
+./project deploy <version>
+./project rollback
+./project admin-probe
+```
+
+Alle drei laufen über die Admin-Oberfläche von ioBroker (OAuth-Login, WebSocket, `cmdExec` der
+ioBroker-CLI auf `IOB_HOST_OBJECT`). Zugangsdaten stehen in `IOB_SECRET_FILE` (Zeilen
+`username: <wert>` und `passwort: <wert>`); Benutzername, Passwort, Token und WebSocket-URL
+erscheinen nie in Ausgabe, Log oder Zustandsdatei. Die Admin-Oberfläche hat ein selbstsigniertes,
+abgelaufenes Zertifikat (lautet auf `iobroker`); deshalb setzt `./project` `NODE_TLS_REJECT_UNAUTHORIZED=0`
+nur für diese drei Befehle, nie für `check`, `smoke` und `health`.
+
+**`deploy <version>`** (Abweichung von ENGINEERING §5: nur **veröffentlichte** npm-Versionen; ein
+unveröffentlichter Stand braucht erst ein Release mit Pascals Go). Jede Logzeile trägt einen
+ISO-UTC-Zeitstempel. Reihenfolge:
+
+1. Format `MAJOR.MINOR.PATCH` und `npm view iobroker.bluetti@<version> version` müssen die Version liefern,
+   sonst Exit 2 (bis hierhin kein Admin-Kontakt).
+2. Vorher-Stand über die Simple API: `installedVersion` (wird `previous`) und `telemetryFresh` (Baseline).
+3. Login, WebSocket, `getUserPermissions`; `other.execute` muss `true` sein, sonst Exit 2 ohne Mutation.
+4. Zustandsdatei schreiben (`previous` = `current` = vorherige Version, `last_action` = `running`), atomar, Modus 600.
+5. Zeile `MUTATION <iso> url iobroker.bluetti@<version>`, dann `cmdExec` (Timeout 600 s bis `cmdExit`).
+6. Bei `cmdExit` 0: `current` und `deployed_at` setzen, `health` auf die Version alle 15 s, höchstens 300 s.
+   Erstes Grün: `result` = `ok`, `deploy: ok <vorher> -> <version>`, Exit 0.
+7. Install-Fehler, Timeout oder `health` nach 300 s rot: Zeile `AUTO-ROLLBACK <iso>`, Rollback auf `previous`
+   (wie `rollback`). Grün: `result` = `rolled_back`, Exit 1. Gescheitert: Exit 3.
+
+`deploy` auf die bereits installierte Version ist erlaubt. Installiert wird immer mit `url iobroker.bluetti@<version>`
+(npm-Installation genau dieser Version, Upload, Objekt-Upgrade), nie mit `upgrade` oder `install`.
+
+**`rollback`** braucht eine Zustandsdatei mit `previous` und `current` (sonst Exit 2), prüft wie `deploy` Login und
+`execute` und installiert `previous`. Dann tauschen `current` und `previous`, `deployed_at` wird gesetzt und
+`health` wie oben abgewartet: grün `rollback: ok`, Exit 0. Bei Install-Fehler oder rotem `health` steht `result` auf
+`failed`, die Zeile `ROLLBACK FEHLGESCHLAGEN – keine weiteren Versuche` erscheint und der Exit-Code ist 3. Es folgt
+kein weiterer Installationsversuch. Weil `rollback` tauscht, installiert ein zweiter Aufruf direkt danach die
+Version wieder, von der zurückgerollt wurde.
+
+**`admin-probe`** ist rein lesend: Login, WebSocket, `getUserPermissions`, `cmdExec version bluetti`. Ausgabe
+`execute: <bool>` und `installed: <version>`; Exit 0 nur bei `execute` true und `cmdExit` 0, sonst 1
+(Login- oder Konfigurationsfehler: 2).
+
+Exit-Codes `deploy`/`rollback`: 0 ok, 1 zurückgerollt (nur `deploy`), 2 Konfigurations-/Aufruf-/Berechtigungsfehler
+ohne Mutation, 3 Rollback gescheitert (manuelles Eingreifen nötig).
 
 ## Workflow
 Jeder autonome Lauf arbeitet in einem frischen Clone (z. B. `mktemp -d` unter

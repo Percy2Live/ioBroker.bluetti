@@ -3,7 +3,7 @@
 import { fileURLToPath } from 'node:url';
 import { ConfigError, loadOpsEnv, loadState, opsEnvPath, requireKeys } from './ops-config.mjs';
 
-const INSTANCE = 'bluetti.0';
+export const INSTANCE = 'bluetti.0';
 const FETCH_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_INTERVAL_S = 300;
 // DEFAULT_MAX_BACKOFF_MS in src/lib/bluetti-polling-policy.ts: im Fehler-Backoff pollt der Adapter höchstens alle 15 min.
@@ -12,9 +12,9 @@ const MAX_BACKOFF_S = 900;
 const OBSERVATION_WINDOW_MS = 15 * 60 * 1000;
 const VERSION_FORMAT = /^\d+\.\d+\.\d+$/;
 
-class ApiError extends Error {}
+export class ApiError extends Error {}
 
-async function get(baseUrl, id) {
+export async function get(baseUrl, id) {
 	let res;
 	try {
 		res = await fetch(`${baseUrl}/get/${encodeURIComponent(id)}`, {
