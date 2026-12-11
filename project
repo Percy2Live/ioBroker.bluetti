@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Projekt-Einstieg: ./project check | ./project smoke
+# Projekt-Einstieg: ./project check | ./project smoke | ./project health [<version>]
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 usage() {
-  echo "Usage: ./project <check|smoke>" >&2
+  echo "Usage: ./project <check|smoke|health [<version>]>" >&2
   exit 2
 }
 
@@ -42,8 +42,15 @@ cmd_smoke() {
   echo "smoke: ok"
 }
 
+# Lesender Health-Check von bluetti.0; der Exit-Code kommt von health.mjs (0 grün, 1 rot, 2 Konfiguration/Aufruf).
+cmd_health() {
+  shift
+  exec node scripts/ops/health.mjs "$@"
+}
+
 case "${1:-}" in
   check) cmd_check ;;
   smoke) cmd_smoke ;;
+  health) cmd_health "$@" ;;
   *) usage ;;
 esac
