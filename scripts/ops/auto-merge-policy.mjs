@@ -96,3 +96,40 @@ export function findBaseContextTrigger(files) {
 	}
 	return findings;
 }
+
+export const IOBROKER_ACTION_ORGS = ['iobroker', 'iobroker-community-adapters', 'iobroker-bot-orga'];
+
+const USES_LINE = /^\s*(?:-\s+)?uses:\s*(.*)$/;
+
+/**
+ * Sucht ioBroker-Actions ohne Versions-Tag als Ref (Repochecker E8918).
+ *
+ * @param {{ path: string, text: string }[]} files Pfad und Inhalt je Datei
+ * @returns {string[]} Fundstellen als <path>:<zeile>: <uses-wert>, leer = ok
+ */
+export function findUnversionedIoBrokerActions(files) {
+	const findings = [];
+	for (const { path, text } of files) {
+		text.split(/\r?\n/).forEach((line, index) => {
+			const match = USES_LINE.exec(line);
+			if (!match) {
+				return;
+			}
+			const value = match[1]
+				.trim()
+				.replace(/^["']|["']$/g, '')
+				.split(/[\s#]/)[0];
+			if (value.startsWith('./') || value.startsWith('docker://')) {
+				return;
+			}
+			if (!IOBROKER_ACTION_ORGS.includes(value.split('/')[0].toLowerCase())) {
+				return;
+			}
+			const at = value.lastIndexOf('@');
+			if (at === -1 || !/^v\d/.test(value.slice(at + 1))) {
+				findings.push(`${path}:${index + 1}: ${value}`);
+			}
+		});
+	}
+	return findings;
+}

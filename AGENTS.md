@@ -173,6 +173,8 @@ Der Workflow `.github/workflows/automerge-dependabot.yml` ist der einzige Auto-M
 auf `pull_request`, nur für `dependabot[bot]`, und mergt per Squash, sobald die Checks grün sind.
 Die Regeln stehen in `.github/auto-merge.yml`: `production` bis `semver:patch`, `development` und
 `package-lock` bis `semver:minor`. Major-Updates werden nie automatisch gemergt.
+Die Action ist per Versions-Tag `@v1` eingebunden, nicht per SHA: Der ioBroker-Repochecker verlangt bei
+ioBroker-Actions einen Ref wie `@v1` (E8918), `scripts/ops/auto-merge-policy.test.mjs` schlägt sonst fehl.
 `scripts/ops/auto-merge-policy.test.mjs` (Teil von `./project check`) hält diese Regeln fest und
 schlägt fehl, sobald eine Workflow-Datei den Base-Kontext-Trigger nutzt (Issue #189).
 Stoppschalter bei einem Fehl-Merge: `gh workflow disable "Auto-Merge Dependabot PRs"`, danach ein

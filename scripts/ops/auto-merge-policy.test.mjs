@@ -5,6 +5,7 @@ import {
 	BASE_CONTEXT_TRIGGER,
 	checkAutoMergeConfig,
 	findBaseContextTrigger,
+	findUnversionedIoBrokerActions,
 	parseAutoMergeConfig,
 } from './auto-merge-policy.mjs';
 
@@ -92,5 +93,37 @@ describe('Workflow-Trigger', () => {
 		const text = `name: x\non:\n  ${BASE_CONTEXT_TRIGGER}:\n    types: [opened]\n`;
 		const path = '.github/workflows/x.yml';
 		assert.deepEqual(findBaseContextTrigger([{ path, text }]), [`${path}:3`]);
+	});
+});
+
+describe('Action-Refs', () => {
+	it('ioBroker-Actions nutzen einen Versions-Tag', () => {
+		const files = readdirSync(WORKFLOWS_DIR)
+			.filter(name => /\.ya?ml$/.test(name))
+			.map(name => ({
+				path: `.github/workflows/${name}`,
+				text: readFileSync(new URL(name, WORKFLOWS_DIR), 'utf8'),
+			}));
+		assert.ok(files.length > 0, 'keine Workflow-Dateien gefunden');
+		assert.deepEqual(findUnversionedIoBrokerActions(files), []);
+	});
+
+	it('SHA-, Branch- und fehlender Ref einer ioBroker-Action sind Befunde, Tags und Fremd-Actions nicht', () => {
+		const text = [
+			'steps:',
+			'  - uses: iobroker-bot-orga/action-automerge-dependabot@cdb8d11b3ff0bd8f3b4e9ee41886c187be641fb4 # v1',
+			'  - uses: ioBroker/testing-action-check@main',
+			'  - uses: iobroker/testing-action-adapter',
+			'  - uses: ioBroker/testing-action-deploy@v1',
+			'  - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567',
+			'  - uses: ./local-action',
+			'',
+		].join('\n');
+		const path = '.github/workflows/x.yml';
+		assert.deepEqual(findUnversionedIoBrokerActions([{ path, text }]), [
+			`${path}:2: iobroker-bot-orga/action-automerge-dependabot@cdb8d11b3ff0bd8f3b4e9ee41886c187be641fb4`,
+			`${path}:3: ioBroker/testing-action-check@main`,
+			`${path}:4: iobroker/testing-action-adapter`,
+		]);
 	});
 });
