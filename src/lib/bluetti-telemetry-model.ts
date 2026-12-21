@@ -37,6 +37,16 @@ export const DEVICE_STATES: readonly TelemetryStateDef[] = [
 		id: 'device.online',
 		common: { name: 'Device online', type: 'boolean', role: 'indicator.reachable', read: true, write: false },
 	},
+	{
+		id: 'device.unreachable',
+		common: {
+			name: 'Device unreachable',
+			type: 'boolean',
+			role: 'indicator.maintenance.unreach',
+			read: true,
+			write: false,
+		},
+	},
 ];
 
 // Battery/power telemetry. Live values are populated from TELEMETRY_FIELD_MAP.
@@ -388,7 +398,9 @@ export function mapDeviceMetadata(product: BluettiUserProduct): Record<string, T
 	if (model !== '') {
 		values['device.model'] = model;
 	}
-	values['device.online'] = isOnline(product.online);
+	const online = isOnline(product.online);
+	values['device.online'] = online;
+	values['device.unreachable'] = !online;
 	return values;
 }
 

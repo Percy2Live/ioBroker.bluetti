@@ -92,6 +92,20 @@ describe('bluetti telemetry model', () => {
 			}
 		});
 
+		it('defines device.unreachable next to device.online', () => {
+			const byId = new Map(TELEMETRY_STATES.map(s => [s.id, s.common]));
+			const unreachable = byId.get('device.unreachable');
+			const online = byId.get('device.online');
+			if (!unreachable || !online) {
+				throw new Error('device.unreachable / device.online state is not defined');
+			}
+			expect(unreachable.type).to.equal('boolean');
+			expect(unreachable.role).to.equal('indicator.maintenance.unreach');
+			expect(unreachable.read).to.equal(true);
+			expect(unreachable.write).to.equal(false);
+			expect(online.role).to.equal('indicator.reachable');
+		});
+
 		it('has unique state ids', () => {
 			const ids = TELEMETRY_STATES.map(s => s.id);
 			expect(new Set(ids).size).to.equal(ids.length);
@@ -112,12 +126,17 @@ describe('bluetti telemetry model', () => {
 				'device.name': 'Keller',
 				'device.model': 'EL30V2',
 				'device.online': true,
+				'device.unreachable': false,
 			});
 		});
 
 		it('skips empty metadata and reports offline', () => {
 			const values = mapDeviceMetadata({ sn: 'SN2', online: '0', stateList: [] });
-			expect(values).to.deep.equal({ 'device.serial': 'SN2', 'device.online': false });
+			expect(values).to.deep.equal({
+				'device.serial': 'SN2',
+				'device.online': false,
+				'device.unreachable': true,
+			});
 		});
 	});
 
@@ -320,6 +339,7 @@ describe('bluetti telemetry model', () => {
 				'device.name': 'Keller',
 				'device.model': 'EL30V2',
 				'device.online': true,
+				'device.unreachable': false,
 			});
 		});
 	});
