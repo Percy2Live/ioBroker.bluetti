@@ -215,6 +215,74 @@ describe('Bluetti adapter lifecycle', () => {
 		}
 	});
 
+	it('writes device.unreachable as the inverse of device.online', async () => {
+		// typedetector, vis and iot only recognise reachability via the
+		// indicator.maintenance.unreach role (#202). online '0' is answered with an empty
+		// stateList, i.e. a held snapshot (#185): the metadata must still be written.
+		const cases = [
+			{ online: '0', unreachable: true, reachable: false },
+			{ online: '1', unreachable: false, reachable: true },
+		];
+
+		for (const testCase of cases) {
+			const device = { sn: 'BX-123456', online: testCase.online, isBindByCurUser: '1', stateList: [] };
+			const json = (body: unknown): Promise<Response> =>
+				Promise.resolve(
+					new Response(JSON.stringify(body), {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+					}),
+				);
+
+			const fetchStub = sinon.stub(globalThis, 'fetch');
+			fetchStub.callsFake(input => {
+				const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				if (url.includes('/deviceStates')) {
+					return json({ msgCode: 0, message: 'OK', data: [device] });
+				}
+				if (url.includes('/devices')) {
+					return json({ msgCode: 0, message: 'OK', data: [{ ...device, name: 'Home', model: 'AC300' }] });
+				}
+				// bindDevices
+				return json({ msgCode: 0, message: 'OK', data: null });
+			});
+
+			const { adapter, database } = createAdapter({ deviceSerial: 'BX-123456', pollInterval: 30 });
+			(adapter as unknown as { setTimeout: () => unknown }).setTimeout = () => undefined;
+			(adapter as unknown as { clearTimeout: () => void }).clearTimeout = () => undefined;
+			database.publishState('bluetti.0.auth.tokenJson', {
+				val: '{"access_token":"TOKEN_A","refresh_token":"rA","token_type":"bearer","expires_in":2678391}',
+				ack: true,
+			});
+
+			try {
+				await adapter.readyHandler!();
+				// The first poll starts in pollRunner.start() without being awaited, so wait
+				// until it has written the metadata.
+				for (let waited = 0; waited < 2000; waited += 10) {
+					if (database.getState('bluetti.0.device.unreachable') !== undefined) {
+						break;
+					}
+					await new Promise(resolve => setTimeout(resolve, 10));
+				}
+
+				const unreachable = database.getState('bluetti.0.device.unreachable');
+				const online = database.getState('bluetti.0.device.online');
+				expect(unreachable, `device.unreachable written for online=${testCase.online}`).to.not.be.undefined;
+				expect(unreachable!.val).to.equal(testCase.unreachable);
+				expect(unreachable!.ack).to.equal(true);
+				expect(online!.val).to.equal(testCase.reachable);
+				expect(online!.ack).to.equal(true);
+				const object = database.getObject('bluetti.0.device.unreachable');
+				expect(object, 'device.unreachable object exists').to.not.be.undefined;
+				expect(object!.common.role).to.equal('indicator.maintenance.unreach');
+			} finally {
+				(adapter as unknown as { pollRunner?: { stop(): void } }).pollRunner?.stop();
+				fetchStub.restore();
+			}
+		}
+	});
+
 	it('degrades gracefully when the persisted OAuth token is corrupt', async () => {
 		const { adapter, database } = createAdapter({ deviceSerial: 'BX-123456', pollInterval: 30 });
 
