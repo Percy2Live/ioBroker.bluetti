@@ -158,6 +158,24 @@ Das Gate arbeitet in einem frischen Clone, führt `check` und `smoke` aus, merge
 `gh pr merge --squash --match-head-commit` und schreibt die Gate-Notiz nach
 `refs/notes/commits`.
 
+## Release
+npm- und ioBroker-Releases sind Stufe L und brauchen Pascals Go vor dem Merge des Release-PR.
+
+1. Release-PR `chore: release vX.Y.Z` als ein Commit über `main`: `version` in `package.json`,
+   `package-lock.json` (beide Felder) und `io-package.json`, `news["X.Y.Z"]` in `io-package.json`
+   mit denselben Sprachen wie die Vorversion, im README `### **WORK IN PROGRESS**` ersetzt durch
+   `### X.Y.Z (<Datum>)`.
+2. Nach dem Go Merge über das Gate (`gate-merge --github … --reviewed-sha <head>`).
+3. Annotiertes Tag auf die Merge-SHA: `git tag -a vX.Y.Z <merge-sha> -m "Release vX.Y.Z"`, dann
+   `git push origin vX.Y.Z`. Ein gepushtes Tag wird nicht verschoben; ein Fehler geht als neue
+   Patch-Version raus.
+4. Das Tag startet `test-and-release.yml`. `deploy` hängt an `check-and-lint` und allen
+   `adapter-tests`, publiziert per Trusted Publishing (OIDC, ohne npm-Token) mit Provenance und legt
+   das GitHub-Release an.
+5. Das ioBroker-latest-Repo übernimmt die Version von npm, ohne PR.
+
+`npm run release` wird nicht verwendet: Es pusht direkt auf das geschützte `main`.
+
 ## Schutz von main
 main ist protected: PR-Pflicht, Required Checks `check-and-lint`,
 `adapter-tests (22.x, ubuntu-latest)`, `adapter-tests (24.x, ubuntu-latest)` und
