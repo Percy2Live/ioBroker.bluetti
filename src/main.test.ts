@@ -293,18 +293,24 @@ describe('Bluetti adapter lifecycle', () => {
 		database.publishState('bluetti.0.auth.tokenJson', { val: 'GARBAGE', ack: true });
 
 		// readyHandler must resolve (no crash) even though the stored token is invalid.
-		await adapter.readyHandler!();
+		const fetchStub = sinon.stub(globalThis, 'fetch');
+		try {
+			await adapter.readyHandler!();
 
-		// Polling never starts, so no telemetry objects are created.
-		expect(database.hasObject('bluetti.0.battery.soc')).to.equal(false);
-		expect(database.getState('bluetti.0.info.connection')!.val).to.equal(false);
+			// Polling never starts: no BLUETTI request is made.
+			await new Promise(resolve => setTimeout(resolve, 50));
+			expect(fetchStub.notCalled, 'polling must not start').to.equal(true);
+			expect(database.getState('bluetti.0.info.connection')!.val).to.equal(false);
 
-		const lastError = database.getState('bluetti.0.status.lastError');
-		expect(lastError, 'status.lastError should be written').to.not.be.undefined;
-		expect(lastError!.val).to.match(/invalid|corrupt|token/i);
-		expect(
-			adapter.log.warn.calledWith(sinon.match(/invalid|corrupt|token/i)),
-			'should warn about the corrupt token',
-		).to.equal(true);
+			const lastError = database.getState('bluetti.0.status.lastError');
+			expect(lastError, 'status.lastError should be written').to.not.be.undefined;
+			expect(lastError!.val).to.match(/invalid|corrupt|token/i);
+			expect(
+				adapter.log.warn.calledWith(sinon.match(/invalid|corrupt|token/i)),
+				'should warn about the corrupt token',
+			).to.equal(true);
+		} finally {
+			fetchStub.restore();
+		}
 	});
 });
