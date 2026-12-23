@@ -169,9 +169,12 @@ npm- und ioBroker-Releases sind Stufe L und brauchen Pascals Go vor dem Merge de
 3. Annotiertes Tag auf die Merge-SHA: `git tag -a vX.Y.Z <merge-sha> -m "Release vX.Y.Z"`, dann
    `git push origin vX.Y.Z`. Ein gepushtes Tag wird nicht verschoben; ein Fehler geht als neue
    Patch-Version raus.
-4. Das Tag startet `test-and-release.yml`. `deploy` hängt an `check-and-lint` und allen
-   `adapter-tests`, publiziert per Trusted Publishing (OIDC, ohne npm-Token) mit Provenance und legt
-   das GitHub-Release an.
+4. Das Tag startet `test-and-release.yml`. `deploy` hängt an `check-and-lint` und `adapter-tests`
+   (Ubuntu und Windows), publiziert per Trusted Publishing (OIDC, ohne npm-Token) mit Provenance
+   und legt das GitHub-Release an. Dessen Text ist der Body des Release-Commits.
+   `adapter-tests-macos` läuft mit, hält `deploy` aber nicht auf, weil GitHub für macOS nicht
+   verlässlich Runner bereitstellt. Der Lauf kann deshalb rot sein, obwohl `deploy` grün ist.
+   `scripts/ops/release-workflow.test.mjs` hält das fest.
 5. Das ioBroker-latest-Repo übernimmt die Version von npm, ohne PR.
 
 `npm run release` wird nicht verwendet: Es pusht direkt auf das geschützte `main`.

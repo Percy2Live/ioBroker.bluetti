@@ -1,6 +1,6 @@
 {
   "name": "iobroker.bluetti",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "BLUETTI power station telemetry",
   "author": {
     "name": "Percy2Live",
