@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runOps } from './deploy.mjs';
 import { AdminError } from './iob-admin.mjs';
 import { saveState } from './ops-config.mjs';
 
 const START = Date.parse('2026-12-11T12:00:00Z');
+const PROJECT = fileURLToPath(new URL('../../project', import.meta.url));
 const INSTALL = version => `url iobroker.bluetti@${version}`;
 
 let dir;
@@ -50,11 +54,22 @@ function harness({
 	args = ['1.0.1'],
 	command = 'deploy',
 	connectError,
+	refs = {},
+	versions = {},
+	changed = [],
 } = {}) {
 	let t = START;
 	const calls = [];
 	const stateAtExec = [];
 	const lines = [];
+	const stdout = [];
+	const gitCalls = [];
+	const resolve = ref => {
+		if (!Object.hasOwn(refs, ref)) {
+			throw new Error(`unbekannter Ref ${ref}`);
+		}
+		return refs[ref];
+	};
 	const instance = { version: installed };
 	let polls = 0;
 	const admin = {
@@ -95,6 +110,22 @@ function harness({
 			t += ms;
 		},
 		now: () => t,
+		// Git-Fake: refs (Ref -> Commit-SHA), versions (Ref -> version in package.json), changed (Diff-Liste).
+		git: async argv => {
+			calls.push(`git ${argv[0]}`);
+			gitCalls.push(argv);
+			if (argv[0] === 'rev-parse') {
+				return resolve(argv.at(-1).replace('^{commit}', ''));
+			}
+			if (argv[0] === 'show') {
+				const ref = argv[1].split(':')[0];
+				resolve(ref);
+				return JSON.stringify({ version: versions[ref] });
+			}
+			resolve(argv[2]);
+			resolve(argv[3]);
+			return changed.join('\n');
+		},
 	};
 	const run = async () => {
 		const code = await runOps({
@@ -102,7 +133,7 @@ function harness({
 			args,
 			opsEnvPath: opsEnv,
 			deps,
-			out: line => lines.push(line),
+			out: line => (lines.push(line), stdout.push(line)),
 			err: line => lines.push(line),
 		});
 		return { code, text: lines.join('\n') };
@@ -112,6 +143,8 @@ function harness({
 		calls,
 		stateAtExec,
 		lines,
+		stdout,
+		gitCalls,
 		elapsed: () => t - START,
 		execCalls: () => calls.filter(c => c.startsWith('url ') || c === 'version bluetti'),
 	};
@@ -237,6 +270,122 @@ describe('deploy', () => {
 		assert.equal(code, 1);
 		assert.match(text, /Installation fehlgeschlagen: Admin-Verbindung geschlossen/);
 		assert.equal(h.execCalls().length, 2);
+	});
+});
+
+const TAG = 'demo-feature-v1';
+const SHA = { tag: 'a'.repeat(40), head: 'b'.repeat(40), old: 'c'.repeat(40), release: 'd'.repeat(40) };
+
+describe('deploy mit Feature-Tag', () => {
+	const options = {
+		args: [TAG],
+		refs: { [`refs/tags/${TAG}`]: SHA.tag, 'refs/tags/v1.1.1': SHA.release },
+		versions: { [`refs/tags/${TAG}`]: '1.1.1' },
+	};
+
+	it('Feature-Tag installiert die Version am Tag', async () => {
+		const h = harness(options);
+		const { code, text } = await h.run();
+		assert.equal(code, 0);
+		assert.deepEqual(h.calls, [
+			'git rev-parse',
+			'git show',
+			'git diff',
+			'npmView',
+			'readInstance',
+			'connect',
+			'permissions',
+			INSTALL('1.1.1'),
+			'health 1.1.1',
+			'close',
+		]);
+		const state = readState();
+		assert.deepEqual([state.current, state.previous, state.last_action.target], ['1.1.1', '1.0.2', '1.1.1']);
+		assert.doesNotMatch(readFileSync(stateFile, 'utf8'), /demo-feature/);
+		assert.match(text, /^2026-12-11T12:00:00.000Z Tag demo-feature-v1 \(a{12}\) -> Version 1\.1\.1$/m);
+		assert.match(text, /^deploy: ok 1\.0\.2 -> 1\.1\.1$/m);
+	});
+
+	it('Feature-Tag mit abweichendem Adapter-Stand - Exit 2', async () => {
+		for (const [variant, message] of [
+			[{ changed: ['src/main.ts'] }, /demo-feature-v1 weicht von v1\.1\.1 ab: src\/main\.ts$/m],
+			[{ refs: {} }, /refs\/tags\/demo-feature-v1 nicht auflösbar/],
+			[{ refs: { [`refs/tags/${TAG}`]: SHA.tag } }, /demo-feature-v1: Vergleich mit v1\.1\.1 nicht möglich/],
+			[{ versions: { [`refs/tags/${TAG}`]: 'next' } }, /ohne Version im Format/],
+		]) {
+			const h = harness({ ...options, ...variant });
+			const { code, text } = await h.run();
+			assert.equal(code, 2);
+			assert.match(text, message);
+			assert.equal(h.calls.filter(c => !c.startsWith('git ')).length, 0);
+			assert.equal(existsSync(stateFile), false);
+		}
+		const h = harness({ ...options, changed: ['src/main.ts'] });
+		await h.run();
+		assert.deepEqual(h.gitCalls.at(-1), [
+			'diff',
+			'--name-only',
+			'refs/tags/v1.1.1',
+			`refs/tags/${TAG}`,
+			'--',
+			'src',
+			'admin',
+			'io-package.json',
+			':(exclude,glob)src/**/*.test.ts',
+		]);
+	});
+});
+
+describe('live-sha', () => {
+	const options = {
+		command: 'live-sha',
+		args: [],
+		refs: { HEAD: SHA.head, 'refs/tags/v1.0.2': SHA.old },
+		versions: { HEAD: '1.1.1' },
+	};
+
+	it('live-sha vor und nach dem Update', async () => {
+		for (const [installed, sha] of [
+			['1.0.2', SHA.old],
+			['1.1.1', SHA.head],
+		]) {
+			const h = harness({ ...options, installed });
+			assert.equal((await h.run()).code, 0);
+			assert.deepEqual(h.lines, [sha]);
+			assert.deepEqual(h.stdout, [sha]);
+			assert.deepEqual(h.calls, ['readInstance', 'git show', 'git rev-parse']);
+			assert.equal(existsSync(stateFile), false);
+		}
+		// Tag v1.0.0 fehlt; installedVersion ist kein x.y.z.
+		for (const installed of ['1.0.0', 'latest']) {
+			const h = harness({ ...options, installed });
+			assert.equal((await h.run()).code, 1);
+			assert.deepEqual(h.stdout, []);
+			assert.equal(h.lines.length, 1);
+		}
+		assert.equal((await harness({ ...options, args: ['1.0.2'] }).run()).code, 2);
+		rmSync(opsEnv);
+		const h = harness(options);
+		assert.equal((await h.run()).code, 1);
+		assert.deepEqual(h.stdout, []);
+		assert.deepEqual(h.calls, []);
+	});
+
+	it('./project live-sha ohne API - Exit 1', async () => {
+		// Port belegen und wieder freigeben: dort lauscht danach niemand.
+		const server = createServer();
+		await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address();
+		await new Promise(resolve => server.close(resolve));
+		writeFileSync(opsEnv, readFileSync(opsEnv, 'utf8').replace('PORT=8087', `PORT=${port}`));
+
+		const res = spawnSync(PROJECT, ['live-sha'], {
+			env: { ...process.env, BLUETTI_OPS_ENV: opsEnv },
+			encoding: 'utf8',
+		});
+		assert.equal(res.status, 1);
+		assert.equal(res.stdout, '');
+		assert.match(res.stderr, /^live-sha: Simple API: .*ECONNREFUSED$/m);
 	});
 });
 

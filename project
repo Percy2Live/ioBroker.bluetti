@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Projekt-Einstieg: ./project check | smoke | health [<version>] | deploy <version> | rollback | admin-probe
+# Projekt-Einstieg: ./project check | smoke | health [<version>] | deploy <version|feature-tag> | rollback | admin-probe | live-sha
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 usage() {
-  echo "Usage: ./project <check|smoke|health [<version>]|deploy <version>|rollback|admin-probe>" >&2
+  echo "Usage: ./project <check|smoke|health [<version>]|deploy <version|feature-tag>|rollback|admin-probe|live-sha>" >&2
   exit 2
 }
 
@@ -54,10 +54,16 @@ cmd_ops() {
   exec env NODE_TLS_REJECT_UNAUTHORIZED=0 node scripts/ops/deploy.mjs "$@"
 }
 
+# live-sha: liest nur Simple API und Git. stdout trägt ausschließlich die SHA, kein TLS-Schalter.
+cmd_live_sha() {
+  exec node scripts/ops/deploy.mjs "$@"
+}
+
 case "${1:-}" in
   check) cmd_check ;;
   smoke) cmd_smoke ;;
   health) cmd_health "$@" ;;
   deploy|rollback|admin-probe) cmd_ops "$@" ;;
+  live-sha) cmd_live_sha "$@" ;;
   *) usage ;;
 esac
