@@ -1,9 +1,9 @@
 {
   "common": {
     "name": "bluetti",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "news": {
-      "1.1.0": {
+      "1.1.1": {
         "en": "Added device.unreachable (role indicator.maintenance.unreach), always the inverse of device.online, so typedetector-based visualisations and iot detect an unreachable station. device.online is unchanged (#202).\nFixed a single glitched poll writing 0 across all telemetry (soc, gridInput, acOutput, dischargeRemaining): a poll that BLUETTI answers with the device marked offline and/or an empty stateList now holds the last-known values and flags health.socStale/health.telemetryFresh instead of overwriting them with zeros (#185).",
         "de": "Neuer State device.unreachable (Rolle indicator.maintenance.unreach), immer die Umkehrung von device.online, damit typedetector-basierte Visualisierungen und iot eine nicht erreichbare Station erkennen. device.online bleibt unverändert (#202).\nBehoben: Ein einzelner fehlerhafter Poll schrieb 0 in alle Telemetriewerte (soc, gridInput, acOutput, dischargeRemaining). Meldet BLUETTI das Gerät offline und/oder liefert eine leere stateList, bleiben jetzt die letzten bekannten Werte erhalten und health.socStale/health.telemetryFresh werden gesetzt, statt die Werte mit Nullen zu überschreiben (#185).",
         "ru": "Добавлен device.unreachable (роль indicator.maintenance.unreach), всегда обратное значение к device.online, чтобы визуализации на основе typedetector и iot распознавали недоступную станцию. device.online не изменён (#202).\nИсправлен единичный сбойный опрос, записывавший 0 во всю телеметрию (soc, gridInput, acOutput, dischargeRemaining): если BLUETTI отвечает на опрос с устройством, помеченным как офлайн, и/или с пустым stateList, теперь сохраняются последние известные значения и устанавливаются health.socStale/health.telemetryFresh вместо перезаписи нулями (#185).",

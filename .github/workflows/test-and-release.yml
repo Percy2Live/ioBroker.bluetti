@@ -45,7 +45,29 @@ jobs:
     strategy:
       matrix:
         node-version: [22.x, 24.x, 26.x]
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: ioBroker/testing-action-adapter@v1
+        with:
+          node-version: ${{ matrix.node-version }}
+          os: ${{ matrix.os }}
+          # Uncomment the following line if your adapter cannot be installed using 'npm ci'
+          # install-command: 'npm install'
+          build: true
+
+  # macOS runs in its own job: `needs` always means the whole matrix job, and
+  # missing macOS runners must not block the npm publish.
+  adapter-tests-macos:
+    needs: check-and-lint
+    if: contains(github.event.head_commit.message, '[skip ci]') == false
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        node-version: [22.x, 24.x, 26.x]
+        os: [macos-latest]
 
     steps:
       - uses: ioBroker/testing-action-adapter@v1
