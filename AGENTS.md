@@ -18,9 +18,10 @@ Voraussetzungen: Node ≥ 22, npm, git.
 ./project check    # Prüfung vor jeder Abgabe
 ./project smoke    # Build + Integrationstest
 ./project health [<version>]   # Lesender Health-Check von bluetti.0 (siehe unten)
-./project deploy <version>     # Veröffentlichte npm-Version auf bluetti.0 ausrollen (siehe unten)
+./project deploy <version|feature-tag>   # Veröffentlichte npm-Version auf bluetti.0 ausrollen (siehe unten)
 ./project rollback             # Gemerkte vorherige Version ausrollen
 ./project admin-probe          # Admin-Weg lesend prüfen
+./project live-sha             # Commit-SHA der laufenden Version ausgeben, lesend (siehe unten)
 ```
 
 `./project check` führt in dieser Reihenfolge aus; der erste rote Schritt beendet
@@ -79,8 +80,8 @@ IOB_SECRET_FILE=<pfad>
 BLUETTI_STATE_FILE=<pfad>
 ```
 
-`health` braucht `IOB_HOST`, `IOB_SIMPLE_API_PORT` und `BLUETTI_STATE_FILE`; die übrigen
-Schlüssel sind für `deploy`/`rollback`. Fehlt die Datei oder ein Pflichtschlüssel, endet
+`health` braucht `IOB_HOST`, `IOB_SIMPLE_API_PORT` und `BLUETTI_STATE_FILE`; `deploy`, `rollback`,
+`admin-probe` und `live-sha` verlangen alle sechs Schlüssel. Fehlt die Datei oder ein Pflichtschlüssel, endet
 `health` mit Exit 2 und nennt Datei bzw. Schlüssel.
 
 Zustandsdatei (`BLUETTI_STATE_FILE`, JSON, schreiben `deploy` und `rollback`; `health` liest nur,
@@ -92,21 +93,35 @@ eine fehlende Datei ist kein Fehler):
 
 ## deploy, rollback, admin-probe
 ```
-./project deploy <version>
+./project deploy <version|feature-tag>
 ./project rollback
 ./project admin-probe
+./project live-sha
 ```
 
-Alle drei laufen über die Admin-Oberfläche von ioBroker (OAuth-Login, WebSocket, `cmdExec` der
-ioBroker-CLI auf `IOB_HOST_OBJECT`). Zugangsdaten stehen in `IOB_SECRET_FILE` (Zeilen
+`deploy`, `rollback` und `admin-probe` laufen über die Admin-Oberfläche von ioBroker (OAuth-Login,
+WebSocket, `cmdExec` der ioBroker-CLI auf `IOB_HOST_OBJECT`). Zugangsdaten stehen in `IOB_SECRET_FILE` (Zeilen
 `username: <wert>` und `passwort: <wert>`); Benutzername, Passwort, Token und WebSocket-URL
 erscheinen nie in Ausgabe, Log oder Zustandsdatei. Die Admin-Oberfläche hat ein selbstsigniertes,
 abgelaufenes Zertifikat (lautet auf `iobroker`); deshalb setzt `./project` `NODE_TLS_REJECT_UNAUTHORIZED=0`
-nur für diese drei Befehle, nie für `check`, `smoke` und `health`.
+nur für diese drei Befehle, nie für `check`, `smoke`, `health` und `live-sha`.
 
-**`deploy <version>`** (Abweichung von ENGINEERING §5: nur **veröffentlichte** npm-Versionen; ein
+**`deploy <version|feature-tag>`** (Abweichung von ENGINEERING §5: nur **veröffentlichte** npm-Versionen; ein
 unveröffentlichter Stand braucht erst ein Release mit Pascals Go). Jede Logzeile trägt einen
-ISO-UTC-Zeitstempel. Reihenfolge:
+ISO-UTC-Zeitstempel.
+
+Statt `MAJOR.MINOR.PATCH` geht ein Feature-Tag `<feature-id>-v<n>`. Es wird vor allem anderen über Git aufgelöst
+(das Tag muss lokal vorhanden sein):
+
+- Ausgerollt wird die `version` aus `package.json` am Tag.
+- Der Adapter-Stand am Tag muss dem von `v<version>` entsprechen: `src` (ohne `*.test.ts`), `admin` und
+  `io-package.json`. Sonst wäre durch das Tag Code belegt, der nie lief.
+- Fehlt das Tag oder `v<version>`, ist die Version nicht lesbar oder weicht der Stand ab: Exit 2 ohne
+  Admin-Kontakt; bei Abweichung nennt die Meldung die Dateien.
+- Danach läuft `deploy` wie mit der Version. Die Zustandsdatei enthält nur Versionen, nie das Tag; eine
+  Logzeile nennt Tag, Kurz-SHA und Version.
+
+Reihenfolge:
 
 1. Format `MAJOR.MINOR.PATCH` und `npm view iobroker.bluetti@<version> version` müssen die Version liefern,
    sonst Exit 2 (bis hierhin kein Admin-Kontakt).
@@ -135,6 +150,13 @@ Version wieder, von der zurückgerollt wurde.
 
 Exit-Codes `deploy`/`rollback`: 0 ok, 1 zurückgerollt (nur `deploy`), 2 Konfigurations-/Aufruf-/Berechtigungsfehler
 ohne Mutation, 3 Rollback gescheitert (manuelles Eingreifen nötig).
+
+**`live-sha`** ist das Kommando, das die laufende Commit-SHA ausgibt. Es ist rein lesend: Es liest
+`installedVersion` über die Simple API und die Commits aus Git, ohne Admin-Kontakt und ohne Zustandsdatei.
+Entspricht `installedVersion` der Version in `package.json` von `HEAD`, ist es die SHA von `HEAD`, sonst die SHA
+des Commits von `v<installedVersion>`. stdout enthält bei Erfolg genau diese eine Zeile (40 Hex-Zeichen), sonst
+nichts. Exit 0 ok; 1 nicht feststellbar, stdout leer und Grund auf stderr (API nicht erreichbar, Version oder
+Tag fehlt, Git-Fehler, Betreiberdatei fehlt oder unvollständig); 2 bei Argumenten.
 
 ## Workflow
 Jeder autonome Lauf arbeitet in einem frischen Clone (z. B. `mktemp -d` unter

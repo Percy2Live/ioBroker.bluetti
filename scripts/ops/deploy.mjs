@@ -1,5 +1,7 @@
 // deploy, rollback und admin-probe für bluetti.0 über die Admin-Schnittstelle (cmdExec der ioBroker-CLI).
-// Exit 0 ok, 1 nicht ok (zurückgerollt bzw. Probe rot), 2 Konfigurations-/Aufruffehler, 3 Rollback gescheitert.
+// live-sha liest nur Simple API und Git und gibt die Commit-SHA der laufenden Version aus.
+// Exit 0 ok, 1 nicht ok (zurückgerollt, Probe rot bzw. SHA nicht feststellbar), 2 Konfigurations-/Aufruffehler,
+// 3 Rollback gescheitert.
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -9,6 +11,10 @@ import { ConfigError, loadOpsEnv, loadState, opsEnvPath, requireKeys, saveState 
 
 const PACKAGE = 'iobroker.bluetti';
 const VERSION_FORMAT = /^\d+\.\d+\.\d+$/;
+const TAG_FORMAT = /^[A-Za-z0-9][A-Za-z0-9._-]*-v[1-9]\d*$/;
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+// Was vom Adapter ausgeliefert wird: an diesen Pfaden muss ein Feature-Tag dem Release-Tag entsprechen.
+const SHIPPED_PATHS = ['src', 'admin', 'io-package.json', ':(exclude,glob)src/**/*.test.ts'];
 const HEALTH_INTERVAL_MS = 15_000;
 const HEALTH_TIMEOUT_MS = 300_000;
 const REQUIRED_KEYS = [
@@ -32,6 +38,12 @@ async function npmView(version) {
 	}
 }
 
+// Git im Repo dieses Skripts, ohne Shell; wirft bei Exit ≠ 0.
+async function git(args) {
+	const { stdout } = await promisify(execFile)('git', args, { cwd: REPO_ROOT });
+	return stdout.trim();
+}
+
 // Vorher-Stand über die Simple API (lesend).
 async function readInstance(config) {
 	const baseUrl = `http://${config.IOB_HOST}:${config.IOB_SIMPLE_API_PORT}`;
@@ -49,11 +61,11 @@ async function readInstance(config) {
 
 /**
  * @param {object} opts
- * @param {'deploy'|'rollback'|'admin-probe'} opts.command
+ * @param {'deploy'|'rollback'|'admin-probe'|'live-sha'} opts.command
  * @param {string[]} [opts.args]
  * @param {string} opts.opsEnvPath Pfad der Betreiberdatei
  * @param {object} [opts.deps] injizierbar: npmView(version), readInstance(config), connectAdmin(config),
- *   health(expected), sleep(ms), now()
+ *   health(expected), sleep(ms), now(), git(args)
  * @returns {Promise<number>} Exit-Code
  */
 export async function runOps({
@@ -71,6 +83,7 @@ export async function runOps({
 		health: expected => runHealth({ args: [expected], opsEnvPath: envPath, out, err }),
 		sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
 		now: Date.now,
+		git,
 		...deps,
 	};
 	const iso = () => new Date(d.now()).toISOString();
@@ -146,11 +159,76 @@ export async function runOps({
 		save();
 	}
 
-	async function deploy() {
-		const version = args[0];
-		if (args.length !== 1 || !VERSION_FORMAT.test(version)) {
-			throw new ConfigError('Aufruf: deploy <version> mit Format MAJOR.MINOR.PATCH');
+	async function commitOf(ref) {
+		try {
+			return await d.git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+		} catch {
+			throw new ConfigError(`${ref} nicht auflösbar`);
 		}
+	}
+
+	// version aus package.json am Ref, nicht aus dem Arbeitsbaum.
+	async function versionAt(ref) {
+		let version;
+		try {
+			version = JSON.parse(await d.git(['show', `${ref}:package.json`])).version;
+		} catch {
+			throw new ConfigError(`package.json an ${ref} nicht lesbar`);
+		}
+		if (!VERSION_FORMAT.test(version ?? '')) {
+			throw new ConfigError(`package.json an ${ref} ohne Version im Format MAJOR.MINOR.PATCH`);
+		}
+		return version;
+	}
+
+	// Version am Feature-Tag; nur wenn der ausgelieferte Adapter-Stand dort dem von v<version> entspricht.
+	async function versionOfTag(tag) {
+		const ref = `refs/tags/${tag}`;
+		const sha = await commitOf(ref);
+		const version = await versionAt(ref);
+		let changed;
+		try {
+			changed = await d.git(['diff', '--name-only', `refs/tags/v${version}`, ref, '--', ...SHIPPED_PATHS]);
+		} catch {
+			throw new ConfigError(`Tag ${tag}: Vergleich mit v${version} nicht möglich (fehlt das Tag v${version}?)`);
+		}
+		if (changed) {
+			throw new ConfigError(`Tag ${tag} weicht von v${version} ab: ${changed.split('\n').join(', ')}`);
+		}
+		log(`Tag ${tag} (${sha.slice(0, 12)}) -> Version ${version}`);
+		return version;
+	}
+
+	// Nur lesend. stdout trägt ausschließlich die SHA; jeder Grund geht nach stderr.
+	async function liveSha() {
+		if (args.length !== 0) {
+			err('live-sha: Aufruf: live-sha (ohne Argumente)');
+			return 2;
+		}
+		try {
+			config = loadOpsEnv(envPath);
+			requireKeys(config, REQUIRED_KEYS, envPath);
+			const { installedVersion } = await d.readInstance(config).catch(e => {
+				throw new ConfigError(`Simple API: ${e.message}`);
+			});
+			if (!VERSION_FORMAT.test(installedVersion ?? '')) {
+				throw new ConfigError('installedVersion nicht lesbar');
+			}
+			const atHead = installedVersion === (await versionAt('HEAD'));
+			out(await commitOf(atHead ? 'HEAD' : `refs/tags/v${installedVersion}`));
+			return 0;
+		} catch (e) {
+			err(`live-sha: ${e.message}`);
+			return 1;
+		}
+	}
+
+	async function deploy() {
+		const [requested] = args;
+		if (args.length !== 1 || !(VERSION_FORMAT.test(requested) || TAG_FORMAT.test(requested))) {
+			throw new ConfigError('Aufruf: deploy <version> (MAJOR.MINOR.PATCH) oder deploy <feature-id>-v<n>');
+		}
+		const version = VERSION_FORMAT.test(requested) ? requested : await versionOfTag(requested);
 		if ((await d.npmView(version)) !== version) {
 			throw new ConfigError(`Version ${version} ist nicht veröffentlicht (npm view ${PACKAGE}@${version})`);
 		}
@@ -236,10 +314,14 @@ export async function runOps({
 		}
 	}
 
+	// Eigener Weg: live-sha hat andere Exit-Codes als die Admin-Befehle.
+	if (command === 'live-sha') {
+		return liveSha();
+	}
 	const commands = { deploy, rollback, 'admin-probe': adminProbe };
 	try {
 		if (!Object.hasOwn(commands, command)) {
-			throw new ConfigError('Aufruf: deploy <version> | rollback | admin-probe');
+			throw new ConfigError('Aufruf: deploy <version|feature-tag> | rollback | admin-probe | live-sha');
 		}
 		config = loadOpsEnv(envPath);
 		requireKeys(config, REQUIRED_KEYS, envPath);
