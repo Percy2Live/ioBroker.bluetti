@@ -158,6 +158,35 @@ describe('BluettiPollRunner', () => {
 		expect(h.timers).to.have.length(0);
 	});
 
+	it('does not report a poll that settles after stop', async () => {
+		for (const outcome of ['success', 'failure', 'watchdog']) {
+			const gate = deferred<void>();
+			const h = makeHarness(
+				() => gate.promise,
+				() => 'network',
+				45_000,
+			);
+			h.runner.start();
+			await flush();
+			h.runner.stop();
+
+			if (outcome === 'success') {
+				gate.resolve();
+			} else if (outcome === 'failure') {
+				gate.reject(new Error('boom'));
+			} else {
+				h.timers[0].callback();
+			}
+			await flush();
+
+			expect(h.successCount, outcome).to.equal(0);
+			expect(h.failures, outcome).to.deep.equal([]);
+			expect(h.policy.health(), outcome).to.include({ lastSuccessAt: null, lastFailureAt: null });
+			// Only the watchdog was ever armed: nothing is rescheduled.
+			expect(h.timers, outcome).to.have.length(1);
+		}
+	});
+
 	it('cancels a pending timer on stop', async () => {
 		const h = makeHarness(() => Promise.resolve());
 		h.runner.start();

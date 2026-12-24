@@ -8,6 +8,13 @@ export const DEFAULT_MAX_BACKOFF_MS = 15 * 60_000;
 export const DEFAULT_BACKOFF_FACTOR = 2;
 export const DEFAULT_OUTAGE_THRESHOLD = 3;
 export const DEFAULT_STALENESS_THRESHOLD_MS = 5 * 60_000;
+// Completely rejected polls (the token refresh worked) only mean an invalid login once
+// there are this many in a row and the first one is at least this old.
+export const AUTH_REJECTED_POLL_THRESHOLD = 3;
+export const AUTH_REJECTED_MIN_DURATION_MS = 30 * 60_000;
+
+// 'auth': the login is invalid. 'auth_rejected': a poll was rejected despite a working refresh.
+export type BluettiPollErrorKind = BluettiCloudErrorKind | 'auth_rejected';
 
 // Human-readable reasons exposed via BluettiPollingHealth.outageReason. Auth/config
 // problems are reported distinctly from real outage signals so downstream consumers
@@ -15,9 +22,9 @@ export const DEFAULT_STALENESS_THRESHOLD_MS = 5 * 60_000;
 export type BluettiOutageReason = '' | 'auth_failed' | 'consecutive_failures' | 'stale_telemetry';
 
 // Error kinds that signal a possibly unreachable/degraded BLUETTI cloud and should
-// trigger backoff. 'auth' is deliberately excluded: a 401/403 means the cloud IS
-// reachable and the problem is credentials/config, not an outage.
-const BACKOFF_ERROR_KINDS: ReadonlySet<BluettiCloudErrorKind> = new Set([
+// trigger backoff. 'auth' and 'auth_rejected' are deliberately excluded: the cloud IS
+// reachable and the problem is the login, not an outage.
+const BACKOFF_ERROR_KINDS: ReadonlySet<BluettiPollErrorKind> = new Set([
 	'timeout',
 	'network',
 	'http',
@@ -25,7 +32,7 @@ const BACKOFF_ERROR_KINDS: ReadonlySet<BluettiCloudErrorKind> = new Set([
 	'invalid_response',
 ]);
 
-export function isBackoffErrorKind(kind: BluettiCloudErrorKind): boolean {
+export function isBackoffErrorKind(kind: BluettiPollErrorKind): boolean {
 	return BACKOFF_ERROR_KINDS.has(kind);
 }
 
@@ -54,7 +61,7 @@ export interface BluettiPollingHealth {
 	telemetryFresh: boolean;
 	socStale: boolean;
 	outageReason: BluettiOutageReason;
-	lastErrorKind: BluettiCloudErrorKind | null;
+	lastErrorKind: BluettiPollErrorKind | null;
 	lastSuccessAt: number | null;
 	lastFailureAt: number | null;
 }
@@ -75,7 +82,9 @@ export class BluettiPollingPolicy {
 
 	private consecutiveFailures = 0;
 	private authFailed = false;
-	private lastErrorKind: BluettiCloudErrorKind | null = null;
+	private rejectedPolls = 0;
+	private firstRejectedAt: number | null = null;
+	private lastErrorKind: BluettiPollErrorKind | null = null;
 	private lastSuccessAt: number | null = null;
 	private lastFailureAt: number | null = null;
 
@@ -97,22 +106,35 @@ export class BluettiPollingPolicy {
 	public recordSuccess(): void {
 		this.consecutiveFailures = 0;
 		this.authFailed = false;
+		this.rejectedPolls = 0;
+		this.firstRejectedAt = null;
 		this.lastErrorKind = null;
 		this.lastSuccessAt = this.now();
 	}
 
-	// Record a failed poll, classified by error kind.
-	public recordFailure(kind: BluettiCloudErrorKind): void {
+	// Record a failed poll, classified by error kind. Only a success clears authFailed.
+	public recordFailure(kind: BluettiPollErrorKind): void {
+		const now = this.now();
 		this.lastErrorKind = kind;
-		this.lastFailureAt = this.now();
+		this.lastFailureAt = now;
 		if (isBackoffErrorKind(kind)) {
-			this.authFailed = false;
 			this.consecutiveFailures += 1;
-		} else {
-			// Auth/config error: cloud is reachable, so this is not an outage and
-			// must not escalate backoff or raise outage suspicion.
+			return;
+		}
+		// Login problem: the cloud is reachable, so this is not an outage and must not
+		// escalate backoff or raise outage suspicion.
+		this.consecutiveFailures = 0;
+		if (kind === 'auth') {
 			this.authFailed = true;
-			this.consecutiveFailures = 0;
+			return;
+		}
+		this.rejectedPolls += 1;
+		this.firstRejectedAt ??= now;
+		if (
+			this.rejectedPolls >= AUTH_REJECTED_POLL_THRESHOLD &&
+			now - this.firstRejectedAt >= AUTH_REJECTED_MIN_DURATION_MS
+		) {
+			this.authFailed = true;
 		}
 	}
 
