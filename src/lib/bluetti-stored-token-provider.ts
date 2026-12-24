@@ -140,6 +140,18 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 		return Promise.resolve();
 	}
 
+	// BLUETTI accepted the token after rejecting it, so that rejection must not force a
+	// refresh on the next call. A token near expiry is still refreshed.
+	public markTokenAccepted(): Promise<void> {
+		this.tokenExpired = false;
+		return Promise.resolve();
+	}
+
+	public getTokenAgeMs(): number | undefined {
+		const createdAt = this.token?.created_at;
+		return createdAt === undefined ? undefined : this.now() - normalizeEpochMs(createdAt);
+	}
+
 	public isAuthenticated(): boolean {
 		return !!this.token?.access_token;
 	}

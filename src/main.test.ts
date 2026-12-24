@@ -70,7 +70,116 @@ function createAdapter(config: TestConfig): { adapter: MockAdapter; database: Mo
 	return { adapter: created, database };
 }
 
+interface SimulatedCloud {
+	adapter: MockAdapter;
+	database: MockDatabase;
+	nextPoll(): Promise<() => void>;
+	stop(): void;
+}
+
+// Starts the adapter against a simulated BLUETTI cloud. `answers` are the msgCodes of the
+// successive /deviceStates requests; once the list is used up every request is accepted.
+// The retry pauses run at once, the poll watchdog never, and the next poll only when the
+// test calls the function returned by nextPoll().
+async function startWithSimulatedCloud(answers: number[]): Promise<SimulatedCloud> {
+	const reply = (body: unknown): Promise<Response> =>
+		Promise.resolve(new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } }));
+	const stateList = [{ fnCode: 'SOC', fnValue: '55' }];
+	const device = { sn: 'BX-123456', online: '1', isBindByCurUser: '1', stateList };
+	const fetchStub = sinon.stub(globalThis, 'fetch').callsFake(input => {
+		const url = input instanceof Request ? input.url : input.toString();
+		if (url.includes('/oauth2/token')) {
+			return reply({ access_token: 'FAKE_NEW_ACCESS', refresh_token: 'FAKE_NEW_REFRESH', expires_in: 3600 });
+		}
+		const msgCode = url.includes('/deviceStates') ? (answers.shift() ?? 0) : 0;
+		return reply({ msgCode, data: [device] });
+	});
+
+	const { adapter, database } = createAdapter({ deviceSerial: 'BX-123456', pollInterval: 300 });
+	let scheduled: (() => void) | undefined;
+	Object.assign(adapter, {
+		setTimeout: (callback: () => void, delayMs: number) => {
+			if (delayMs === 5_000 || delayMs === 15_000) {
+				setImmediate(callback);
+			} else if (delayMs !== 120_000) {
+				scheduled = callback;
+			}
+		},
+		clearTimeout: () => undefined,
+	});
+	database.publishState('bluetti.0.auth.tokenJson', {
+		val: JSON.stringify({
+			access_token: 'FAKE_OLD_ACCESS',
+			refresh_token: 'FAKE_OLD_REFRESH',
+			created_at: Math.floor(Date.now() / 1000) - 1834,
+			expires_in: 2_678_391,
+		}),
+		ack: true,
+	});
+	await adapter.readyHandler!();
+
+	return {
+		adapter,
+		database,
+		// Resolves once the running poll has finished and scheduled its successor.
+		async nextPoll(): Promise<() => void> {
+			for (let waited = 0; waited < 1000 && !scheduled; waited += 10) {
+				await new Promise(resolve => setTimeout(resolve, 10));
+			}
+			const poll = scheduled;
+			scheduled = undefined;
+			expect(poll, 'the next poll must be scheduled').to.not.be.undefined;
+			return poll!;
+		},
+		stop(): void {
+			(adapter as unknown as { pollRunner?: { stop(): void } }).pollRunner?.stop();
+			fetchStub.restore();
+		},
+	};
+}
+
 describe('Bluetti adapter lifecycle', () => {
+	it('keeps the poll successful when the same token is accepted after the pause', async () => {
+		const cloud = await startWithSimulatedCloud([805, 805]);
+		try {
+			await cloud.nextPoll();
+
+			const authFailed = cloud.adapter.setState
+				.getCalls()
+				.filter(call => call.args[0] === 'health.authFailed')
+				.map(call => call.args[1] as unknown);
+			expect(authFailed).to.include(false).and.not.include(true);
+			expect(cloud.database.getState('bluetti.0.info.connection')!.val).to.equal(true);
+			expect(cloud.database.getState('bluetti.0.battery.soc')?.val).to.equal(55);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('logs rejections without token values', async () => {
+		const cloud = await startWithSimulatedCloud([805, 805, 805]);
+		try {
+			await cloud.nextPoll();
+
+			const { silly, debug, info, warn, error } = cloud.adapter.log;
+			const infoLines = info.getCalls().map(call => String(call.args[0]));
+			const allLines = [silly, debug, info, warn, error]
+				.flatMap(level => level.getCalls())
+				.map(call => call.args.join(' '));
+			const rejections = infoLines.filter(line => line.startsWith('BLUETTI rejected the login:'));
+			expect(rejections).to.have.length(1);
+			expect(rejections[0]).to.match(
+				/^BLUETTI rejected the login: (\+\d+s http 200 api 805; ){3}\+\d+s ok \| token age 183[45]s \| refresh returned a different token: yes \| result: accepted$/,
+			);
+			for (const value of ['FAKE_OLD_ACCESS', 'FAKE_NEW_ACCESS', 'FAKE_OLD_REFRESH', 'FAKE_NEW_REFRESH']) {
+				expect(allLines.filter(line => line.includes(value))).to.deep.equal([]);
+			}
+			expect(allLines.filter(line => line.includes('api 805'))).to.have.length(1);
+		} finally {
+			cloud.stop();
+		}
+	});
+
 	it('onReady sets info.connection to a conservative false', async () => {
 		const { adapter, database } = createAdapter({});
 

@@ -1,10 +1,12 @@
 import { expect } from 'chai';
-import type { BluettiTokenProvider } from './bluetti-cloud-provider';
+import type { BluettiCloudProviderOptions, BluettiTokenProvider } from './bluetti-cloud-provider';
 
 // Mocha imports TypeScript test files as ESM in this scaffold; the explicit .ts
 // suffix is needed at runtime, while the main tsc config does not enable it.
 // @ts-expect-error Runtime import resolved by ts-node.
 import { BluettiCloudProvider, BluettiCloudProviderError, redactSensitiveText } from './bluetti-cloud-provider.ts';
+// @ts-expect-error Runtime import resolved by ts-node.
+import { BluettiStoredTokenProvider } from './bluetti-stored-token-provider.ts';
 
 interface FetchCall {
 	url: string;
@@ -46,7 +48,139 @@ function getAuthorizationHeader(init?: RequestInit): string | undefined {
 	return headers?.Authorization;
 }
 
+interface RejectingCloud {
+	options: BluettiCloudProviderOptions;
+	sent: (string | undefined)[];
+	pauses: number[];
+	lines: string[];
+}
+
+// Answers each request with the next entry: an API msgCode, an HTTP 403 or a network error.
+// Time only passes while refreshing (1 s) and while waiting.
+function rejectingCloud(answers: (number | 'http403' | 'network')[]): RejectingCloud {
+	const sent: (string | undefined)[] = [];
+	const pauses: number[] = [];
+	const lines: string[] = [];
+	let now = 0;
+	const tokenProvider: BluettiTokenProvider = {
+		getAccessToken: () => Promise.resolve('FAKE_OLD'),
+		refreshAccessToken: () => {
+			now += 1_000;
+			return Promise.resolve('FAKE_NEW');
+		},
+	};
+	const fetchImpl: typeof fetch = (_input, init) => {
+		sent.push(getAuthorizationHeader(init));
+		const answer = answers.shift() ?? 0;
+		if (answer === 'network') {
+			return Promise.reject(new Error('socket hang up'));
+		}
+		return Promise.resolve(
+			answer === 'http403' ? textResponse('denied', 403) : jsonResponse({ msgCode: answer, data: [] }),
+		);
+	};
+	const options = {
+		tokenProvider,
+		fetchImpl,
+		wait: (delayMs: number): Promise<void> => {
+			pauses.push(delayMs);
+			now += delayMs;
+			return Promise.resolve();
+		},
+		onRejected: (summary: string): void => {
+			lines.push(summary);
+		},
+		now: () => now,
+	};
+	return { options, sent, pauses, lines };
+}
+
+async function rejectionOf(promise: Promise<unknown>): Promise<Error & { kind?: string }> {
+	try {
+		await promise;
+	} catch (error) {
+		return error as Error;
+	}
+	expect.fail('Expected the promise to reject');
+}
+
 describe('BluettiCloudProvider', () => {
+	it('waits 5 s and 15 s with the same token, then gives up', async () => {
+		const cloud = rejectingCloud([805, 805, 805, 805]);
+
+		const error = await rejectionOf(new BluettiCloudProvider(cloud.options).getUserProducts());
+
+		expect(error.kind).to.equal('auth');
+		expect(error.message).to.equal('BLUETTI cloud token expired');
+		expect(cloud.sent).to.deep.equal(['FAKE_OLD', 'FAKE_NEW', 'FAKE_NEW', 'FAKE_NEW']);
+		expect(cloud.pauses).to.deep.equal([5_000, 15_000]);
+		expect(cloud.lines).to.deep.equal([
+			'BLUETTI rejected the login: +0s http 200 api 805; +1s http 200 api 805; +6s http 200 api 805; ' +
+				'+21s http 200 api 805 | token age unknown | refresh returned a different token: yes | result: rejected',
+		]);
+	});
+
+	it('does not refresh again after a late acceptance', async () => {
+		const cloud = rejectingCloud([805, 805]);
+		let refreshCalls = 0;
+		const tokenProvider = new BluettiStoredTokenProvider({
+			oauthTokenJson: JSON.stringify({ access_token: 'FAKE_OLD', refresh_token: 'r', expires_at: 2_000 }),
+			now: () => 1_000_000,
+			refreshToken: () => {
+				refreshCalls++;
+				return Promise.resolve({ access_token: 'FAKE_NEW' });
+			},
+			persistToken: () => Promise.resolve(),
+		});
+		const provider = new BluettiCloudProvider({ ...cloud.options, tokenProvider });
+
+		await provider.getUserProducts();
+		await provider.getUserProducts();
+
+		expect(refreshCalls).to.equal(1);
+		expect(cloud.sent).to.deep.equal(['FAKE_OLD', 'FAKE_NEW', 'FAKE_NEW', 'FAKE_NEW']);
+		expect(cloud.lines).to.have.length(1);
+	});
+
+	it('stops retrying on a network error', async () => {
+		const cloud = rejectingCloud([805, 805, 'network']);
+
+		const error = await rejectionOf(new BluettiCloudProvider(cloud.options).getUserProducts());
+
+		expect(error.kind).to.equal('network');
+		expect(cloud.sent).to.have.length(3);
+		expect(cloud.pauses).to.deep.equal([5_000]);
+		expect(cloud.lines[0])
+			.to.include('; +6s network |')
+			.and.match(/result: network$/);
+	});
+
+	it('does not pause when the refresh fails', async () => {
+		const cloud = rejectingCloud(['http403']);
+		cloud.options.tokenProvider.refreshAccessToken = () => Promise.reject(new Error('refresh broke'));
+
+		const error = await rejectionOf(new BluettiCloudProvider(cloud.options).getUserProducts());
+
+		expect(error.message).to.equal('refresh broke');
+		expect(cloud.sent).to.have.length(1);
+		expect(cloud.pauses).to.deep.equal([]);
+		expect(cloud.lines).to.deep.equal([
+			'BLUETTI rejected the login: +0s http 403 api - | token age unknown | ' +
+				'refresh returned a different token: - | result: refresh failed',
+		]);
+	});
+
+	it('retries only once without a wait function', async () => {
+		const cloud = rejectingCloud([805, 805, 805]);
+		const provider = new BluettiCloudProvider({ ...cloud.options, wait: undefined });
+
+		const error = await rejectionOf(provider.getUserProducts());
+
+		expect(error.kind).to.equal('auth');
+		expect(cloud.sent).to.have.length(2);
+		expect(cloud.lines[0]).to.match(/result: rejected$/);
+	});
+
 	it('calls the verified device list endpoint with a bare Authorization token', async () => {
 		const calls: FetchCall[] = [];
 		const tokenProvider: BluettiTokenProvider = {

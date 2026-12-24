@@ -58,13 +58,13 @@ interface PendingOAuthCredentials {
 // state does not weaken the overall security posture. See #141.
 const TOKEN_STATE_ID = 'auth.tokenJson';
 
-// Hard ceiling for a single poll cycle handed to the poll runner. Comfortably
-// above the worst-case network path (a token refresh plus a device-states fetch,
-// each capped at the 15 s request timeout) with headroom for the state writes, so
-// legitimate slow polls are never aborted. If a request or state write hangs past
-// this, the runner abandons the cycle and reschedules, so a single stuck poll can
-// never permanently stop polling. See #171.
-const POLL_WATCHDOG_MS = 60_000;
+// Hard ceiling for a single poll cycle handed to the poll runner. Above the
+// worst-case network path (two token refreshes and four device-states requests, each
+// capped at the 15 s request timeout, plus 20 s of pauses between rejected requests:
+// 110 s) with headroom for the state writes, so legitimate slow polls are never
+// aborted. If a request or state write hangs past this, the runner abandons the cycle
+// and reschedules, so a single stuck poll can never permanently stop polling. See #171.
+const POLL_WATCHDOG_MS = 120_000;
 
 class Bluetti extends utils.Adapter {
 	private oauthFlow?: BluettiOAuthFlow;
@@ -164,7 +164,14 @@ class Bluetti extends utils.Adapter {
 		// mirroring the bail-out for missing auth/device above.
 		let provider: BluettiCloudProvider;
 		try {
-			provider = new BluettiCloudProvider({ tokenProvider: this.createStoredTokenProvider() });
+			provider = new BluettiCloudProvider({
+				tokenProvider: this.createStoredTokenProvider(),
+				wait: delayMs =>
+					new Promise(resolve => {
+						this.setTimeout(() => resolve(), delayMs);
+					}),
+				onRejected: summary => this.log.info(summary),
+			});
 		} catch (error) {
 			if (error instanceof BluettiStoredTokenProviderError) {
 				const message = `BLUETTI polling not started: stored token is invalid or corrupt: ${extractSafeErrorMessage(error)}`;
