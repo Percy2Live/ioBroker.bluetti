@@ -19,7 +19,7 @@
 
 Bring your BLUETTI power station's live data into ioBroker: state of charge, PV/grid input and AC/DC output power, plus connection and health indicators for UPS-style automations. Authentication uses the same BLUETTI cloud login as the official Home Assistant integration — no app passwords, no scraping.
 
-> **Status:** working and verified end-to-end against a live BLUETTI account (Elite 30 V2) on js-controller 7.0.7. Not yet published to the ioBroker repositories. The core telemetry is stable; richer per-model telemetry is still being validated against real payloads.
+> **Status:** working and verified end-to-end against a live BLUETTI account (Elite 30 V2) on js-controller 7.0.7. Available in the ioBroker **beta** repository (formerly called **latest**). The core telemetry is stable; richer per-model telemetry is still being validated against real payloads.
 
 ## ✨ Features
 
@@ -39,13 +39,13 @@ Other BLUETTI models that expose the same cloud API are likely to work but are n
 
 ## 📦 Requirements
 
-- ioBroker with **js-controller ≥ 6.0.11** and **admin ≥ 7.6.20**
+- ioBroker with **js-controller ≥ 6.0.11** and **admin ≥ 7.8.23**
 - A BLUETTI account with your device bound in the BLUETTI app
 - The device connected to the BLUETTI cloud (online in the app)
 
 ## 🚀 Installation & setup
 
-> The adapter is not yet in the ioBroker repository. Once accepted, you can install it directly from the ioBroker Admin UI (**Adapter** → search for "bluetti").
+> The adapter is available in the ioBroker **beta** repository (formerly called **latest**). If the **Adapters** tab in Admin does not list "bluetti", open the system settings, activate **beta** on the **Repositories** tab and reload the adapter list. This setting applies to all adapters.
 
 1. Install the adapter and create a `bluetti.0` instance.
 2. Open the instance configuration in ioBroker Admin.
@@ -140,8 +140,6 @@ Architecture and research notes:
 
 - [BLUETTI Home Assistant API notes](docs/research/bluetti-ha-api-notes.md) — source-backed upstream OAuth, token, device and telemetry findings.
 - [Auth, token and device-selection flow](docs/auth-flow.md) — the OAuth/token/device architecture, with the current implementation status noted at the top.
-
-> Until the adapter is published and tagged, `npm run test:repo` reports expected pre-release findings (package not on npm, release not tagged, adapter not yet in the ioBroker repository).
 
 ## Changelog
 
