@@ -144,6 +144,12 @@ Architecture and research notes:
 ## Changelog
 
 <!-- markdownlint-disable-next-line MD024 -->
+### 1.1.2 (2026-12-24)
+- Fixed false authentication failures: BLUETTI sometimes rejects a valid login for a short time. After refreshing the token, the adapter now waits 5 and then 15 seconds and asks again with the same token.
+- `health.authFailed` is now only set when the login is really invalid: BLUETTI rejects the token refresh, or at least three polls in a row are rejected over 30 minutes or more. `status.lastError` then asks you to log in again in the adapter settings. An unreachable cloud is still reported as an outage.
+- Rejected requests are now logged at info level, without any login data.
+
+<!-- markdownlint-disable-next-line MD024 -->
 ### 1.1.1 (2026-12-23)
 - Added `device.unreachable` (role `indicator.maintenance.unreach`), always the inverse of `device.online`, so typedetector-based visualisations and iot detect an unreachable station. `device.online` is unchanged (#202).
 - Fixed a single glitched poll writing 0 across all telemetry (soc, gridInput, acOutput, dischargeRemaining): BLUETTI occasionally answers an otherwise successful poll with the device marked offline and/or an empty stateList, which the adapter wrote through as zeros, so the history showed a phantom empty battery and any soc/gridInput alarm would fire. Such a non-authoritative snapshot now holds the last-known values and flags `health.socStale`/`health.telemetryFresh` instead of overwriting them, and the held poll is logged as a warning (#185).
