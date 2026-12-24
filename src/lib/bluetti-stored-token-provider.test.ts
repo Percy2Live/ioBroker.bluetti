@@ -217,6 +217,48 @@ describe('BluettiStoredTokenProvider', () => {
 		expect(roundTripped).to.not.have.property('created_at');
 	});
 
+	it('clears the expired mark on acceptance but still refreshes near expiry', async () => {
+		let now = 1_000_000;
+		let refreshCalls = 0;
+		const provider = new BluettiStoredTokenProvider({
+			oauthTokenJson: JSON.stringify({
+				access_token: 'accepted-access-token-secret',
+				refresh_token: 'accepted-refresh-token-secret',
+				expires_at: 2_000,
+			}),
+			now: () => now,
+			refreshToken: () => {
+				refreshCalls++;
+				return Promise.resolve({ access_token: 'renewed-access-token-secret', expires_at: 3_000 });
+			},
+			persistToken: () => Promise.resolve(),
+		});
+
+		await provider.markTokenExpired();
+		await provider.markTokenAccepted();
+		expect(await provider.getAccessToken()).to.equal('accepted-access-token-secret');
+		expect(refreshCalls).to.equal(0);
+
+		now = 2_000_000;
+		await provider.markTokenAccepted();
+		expect(await provider.getAccessToken()).to.equal('renewed-access-token-secret');
+		expect(refreshCalls).to.equal(1);
+	});
+
+	it('derives the token age from created_at in seconds or milliseconds', () => {
+		const ageOf = (createdAt?: number): number | undefined =>
+			new BluettiStoredTokenProvider({
+				oauthTokenJson: JSON.stringify({ access_token: 'aged-access-token-secret', created_at: createdAt }),
+				now: () => 20_000_000_000,
+				refreshToken: () => Promise.reject(new Error('unused')),
+				persistToken: () => Promise.resolve(),
+			}).getTokenAgeMs();
+
+		expect(ageOf(19_999_000)).to.equal(1_000_000);
+		expect(ageOf(19_999_000_000)).to.equal(1_000_000);
+		expect(ageOf(undefined)).to.equal(undefined);
+	});
+
 	it('refreshes after the cloud provider marks the token expired', async () => {
 		let refreshCalls = 0;
 		const provider = new BluettiStoredTokenProvider({

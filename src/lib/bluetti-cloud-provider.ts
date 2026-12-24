@@ -6,6 +6,9 @@ const USER_DEVICES_PATH = '/api/bluiotdata/ha/v1/devices';
 const DEVICE_STATES_PATH = '/api/bluiotdata/ha/v1/deviceStates';
 const BIND_DEVICES_PATH = '/api/bluiotdata/ha/v1/bindDevices';
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+// BLUETTI rejects freshly refreshed tokens at times. After the immediate retry with the
+// new token, these pauses precede the further retries with that same token.
+const REJECTION_PAUSES_MS = [5_000, 15_000];
 
 export type BluettiCloudStatusState = 'ok' | 'auth_failed' | 'cloud_unreachable' | 'provider_error';
 export type BluettiCloudErrorKind = 'auth' | 'timeout' | 'network' | 'http' | 'api' | 'invalid_response';
@@ -14,6 +17,8 @@ export interface BluettiTokenProvider {
 	getAccessToken(): Promise<string>;
 	refreshAccessToken?(): Promise<string>;
 	markTokenExpired?(): Promise<void>;
+	markTokenAccepted?(): Promise<void>;
+	getTokenAgeMs?(): number | undefined;
 }
 
 export interface BluettiCloudProviderOptions {
@@ -21,6 +26,11 @@ export interface BluettiCloudProviderOptions {
 	fetchImpl?: typeof fetch;
 	gatewayBaseUrl?: string;
 	requestTimeoutMs?: number;
+	// Without a wait function a rejected request is retried only once, right after the refresh.
+	wait?: (delayMs: number) => Promise<void>;
+	// Receives one line per query that saw a rejection. It never contains token values.
+	onRejected?: (summary: string) => void;
+	now?: () => number;
 }
 
 export interface BluettiUnifyResponse<T> {
@@ -79,12 +89,18 @@ export class BluettiCloudProvider {
 	private readonly fetchImpl: typeof fetch;
 	private readonly gatewayBaseUrl: string;
 	private readonly requestTimeoutMs: number;
+	private readonly wait?: (delayMs: number) => Promise<void>;
+	private readonly onRejected?: (summary: string) => void;
+	private readonly now: () => number;
 
 	public constructor(options: BluettiCloudProviderOptions) {
 		this.tokenProvider = options.tokenProvider;
 		this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
 		this.gatewayBaseUrl = (options.gatewayBaseUrl ?? BLUETTI_GATEWAY_BASE_URL).replace(/\/$/, '');
 		this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+		this.wait = options.wait;
+		this.onRejected = options.onRejected;
+		this.now = options.now ?? Date.now;
 
 		if (!this.fetchImpl) {
 			throw new BluettiCloudProviderError(
@@ -147,21 +163,65 @@ export class BluettiCloudProvider {
 
 	private async request<T>(method: 'GET', path: string, params: Record<string, string> = {}): Promise<T> {
 		let accessToken = await this.tokenProvider.getAccessToken();
+		const startedAt = this.now();
+		const attempts: string[] = [];
+		let tokenAge = 'unknown';
+		let refreshedDiffers = '-';
+		let result = 'rejected';
 
-		for (let attempt = 0; attempt < 2; attempt++) {
-			try {
-				return await this.requestOnce<T>(method, path, accessToken, params);
-			} catch (error) {
-				if (isAuthError(error) && attempt === 0 && this.tokenProvider.refreshAccessToken) {
-					accessToken = await this.tokenProvider.refreshAccessToken();
-					continue;
+		try {
+			for (let attempt = 0; ; attempt++) {
+				const at = `+${Math.round((this.now() - startedAt) / 1000)}s`;
+				try {
+					const data = await this.requestOnce<T>(method, path, accessToken, params);
+					if (attempt > 0) {
+						attempts.push(`${at} ok`);
+						result = 'accepted';
+						await this.tokenProvider.markTokenAccepted?.();
+					}
+					return data;
+				} catch (error) {
+					if (!isAuthError(error)) {
+						if (attempt > 0 && error instanceof BluettiCloudProviderError) {
+							attempts.push(`${at} ${error.kind}`);
+							result = error.kind;
+						}
+						throw error;
+					}
+
+					attempts.push(`${at} http ${error.httpStatus ?? '-'} api ${error.apiCode ?? '-'}`);
+
+					if (attempt === 0) {
+						const ageMs = this.tokenProvider.getTokenAgeMs?.();
+						if (ageMs !== undefined) {
+							tokenAge = `${Math.round(ageMs / 1000)}s`;
+						}
+						if (!this.tokenProvider.refreshAccessToken) {
+							throw error;
+						}
+						result = 'refresh failed';
+						const refreshedToken = await this.tokenProvider.refreshAccessToken();
+						result = 'rejected';
+						refreshedDiffers = refreshedToken === accessToken ? 'no' : 'yes';
+						accessToken = refreshedToken;
+						continue;
+					}
+
+					const pauseMs = REJECTION_PAUSES_MS[attempt - 1];
+					if (!this.wait || pauseMs === undefined) {
+						throw error;
+					}
+					await this.wait(pauseMs);
 				}
-
-				throw error;
+			}
+		} finally {
+			if (attempts.length > 0) {
+				this.onRejected?.(
+					`BLUETTI rejected the login: ${attempts.join('; ')} | token age ${tokenAge} | ` +
+						`refresh returned a different token: ${refreshedDiffers} | result: ${result}`,
+				);
 			}
 		}
-
-		throw new BluettiCloudProviderError('BLUETTI cloud request failed after token refresh', 'auth', 'auth_failed');
 	}
 
 	private async requestOnce<T>(
@@ -246,7 +306,10 @@ export class BluettiCloudProvider {
 
 		if (apiCode === 805) {
 			await this.tokenProvider.markTokenExpired?.();
-			throw new BluettiCloudProviderError('BLUETTI cloud token expired', 'auth', 'auth_failed', { apiCode });
+			throw new BluettiCloudProviderError('BLUETTI cloud token expired', 'auth', 'auth_failed', {
+				httpStatus: response.status,
+				apiCode,
+			});
 		}
 
 		if (apiCode !== 0) {
