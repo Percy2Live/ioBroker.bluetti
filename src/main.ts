@@ -19,6 +19,7 @@ import {
 } from './lib/bluetti-oauth-flow';
 import { BluettiOAuthTokenClient } from './lib/bluetti-oauth-token-client';
 import { BluettiPollRunner } from './lib/bluetti-poll-runner';
+import { BluettiRuntimeForecaster, type RuntimeForecast, type RuntimePoll } from './lib/bluetti-runtime-forecast';
 import {
 	BluettiPollingPolicy,
 	MIN_POLL_INTERVAL_MS,
@@ -73,6 +74,8 @@ const POLL_WATCHDOG_MS = 120_000;
 
 const RELOGIN_HINT = 'BLUETTI login is no longer valid. Please log in again in the adapter settings.';
 
+const NO_FORECAST: RuntimeForecast = { remainingMinutes: null, warning: false };
+
 class Bluetti extends utils.Adapter {
 	private oauthFlow?: BluettiOAuthFlow;
 	private readonly pendingOAuthCredentials = new Map<string, PendingOAuthCredentials>();
@@ -87,6 +90,9 @@ class Bluetti extends utils.Adapter {
 	// live telemetry was held at its last-known value (see #185). Reset at the start of
 	// every poll so a stale hold never leaks into a later poll's health write.
 	private lastSnapshotHeld = false;
+	// Model and telemetry of the running poll for the runtime forecast; stays null
+	// unless that poll delivered a fresh snapshot.
+	private freshSnapshot: Pick<RuntimePoll, 'model' | 'values'> | null = null;
 	private lastKnownModel: string | null = null;
 	private lastApiStatus = 'unknown';
 	// Device model/name from getUserProducts, cached once at poll start. The
@@ -165,6 +171,11 @@ class Bluetti extends utils.Adapter {
 
 		await this.ensureTelemetryObjects();
 
+		// One forecaster per poll loop, so no load history or warning survives a restart.
+		// Clear the states right away: values of an earlier run are outdated.
+		const forecaster = new BluettiRuntimeForecaster();
+		await this.writeRuntimeStates(NO_FORECAST);
+
 		// Constructing the token provider parses the persisted OAuth token, which throws
 		// on corrupt/invalid JSON. Degrade gracefully instead of crashing into a restart
 		// loop (see #71): stay idle with info.connection false and surface the error,
@@ -201,6 +212,9 @@ class Bluetti extends utils.Adapter {
 		}
 
 		await this.cacheDeviceMetadata(provider, deviceSerial);
+		if (this.cachedDeviceModel === null) {
+			this.cachedDeviceModel = await this.readStoredDeviceModel(deviceSerial);
+		}
 
 		const pollIntervalMs = Math.min(
 			Math.max(Math.round(this.config.pollInterval * 1000), MIN_POLL_INTERVAL_MS),
@@ -217,6 +231,7 @@ class Bluetti extends utils.Adapter {
 				// Reset before the fetch so a failing poll (which throws before the
 				// assignment below) never inherits a previous poll's hold state.
 				this.lastSnapshotHeld = false;
+				this.freshSnapshot = null;
 				const products = await provider.getDeviceStates(deviceSerial);
 				const product = products.find(candidate => candidate.sn === deviceSerial) ?? products[0];
 				// An absent product is itself an empty response: hold last values and flag stale.
@@ -231,6 +246,7 @@ class Bluetti extends utils.Adapter {
 				await this.setState('info.connection', true, true);
 				await this.setState('status.lastUpdate', new Date().toISOString(), true);
 				await this.setState('status.lastError', '', true);
+				await this.writeRuntimeForecast(forecaster, this.freshSnapshot);
 				await this.writeHealth(policy.health());
 			},
 			onFailure: async (kind, error) => {
@@ -247,6 +263,7 @@ class Bluetti extends utils.Adapter {
 					}
 				}
 				await this.setState('status.lastError', lastError, true);
+				await this.writeRuntimeForecast(forecaster, null);
 				await this.writeHealth(policy.health());
 			},
 		});
@@ -304,6 +321,36 @@ class Bluetti extends utils.Adapter {
 		}
 	}
 
+	// Returns the model stored by an earlier run, but only if it belongs to the configured device.
+	private async readStoredDeviceModel(deviceSerial: string): Promise<string | null> {
+		const serial = await this.getStateAsync('device.serial');
+		const model = await this.getStateAsync('device.model');
+		if (serial?.val !== deviceSerial || typeof model?.val !== 'string') {
+			return null;
+		}
+		return model.val.trim() || null;
+	}
+
+	// Feeds one finished poll into the forecast (null: failed or held) and writes the
+	// result. A failing calculation must not turn a successful poll into a failed one.
+	private async writeRuntimeForecast(
+		forecaster: BluettiRuntimeForecaster,
+		snapshot: Pick<RuntimePoll, 'model' | 'values'> | null,
+	): Promise<void> {
+		let forecast = NO_FORECAST;
+		try {
+			forecast = forecaster.update({ at: Date.now(), model: snapshot?.model, values: snapshot?.values ?? null });
+		} catch (error) {
+			this.log.warn(`BLUETTI runtime forecast failed: ${extractSafeErrorMessage(error)}`);
+		}
+		await this.writeRuntimeStates(forecast);
+	}
+
+	private async writeRuntimeStates({ remainingMinutes, warning }: RuntimeForecast): Promise<void> {
+		await this.setState('battery.runtimeRemaining', remainingMinutes, true);
+		await this.setState('battery.runtimeWarning', warning, true);
+	}
+
 	// Writes a device-states snapshot. Returns true when the live telemetry was written,
 	// false when the snapshot was non-authoritative (device offline / empty stateList)
 	// and the last-known battery/power values were held instead (see #185).
@@ -327,7 +374,9 @@ class Bluetti extends utils.Adapter {
 			);
 			return false;
 		}
-		await this.writeStateValues({ ...metadata, ...mapTelemetryFields(product) });
+		const values = mapTelemetryFields(product);
+		this.freshSnapshot = { model: enrichedProduct.model, values };
+		await this.writeStateValues({ ...metadata, ...values });
 		return true;
 	}
 

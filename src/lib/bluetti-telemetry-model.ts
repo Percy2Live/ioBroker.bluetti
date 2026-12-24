@@ -93,6 +93,31 @@ export const BATTERY_STATES: readonly TelemetryStateDef[] = [
 			desc: 'Estimated minutes until the battery is fully charged; 0 when not charging (fnCode ChgFullTime).',
 		},
 	},
+	// The two runtime states are calculated by the adapter and have no fnCode.
+	{
+		id: 'battery.runtimeRemaining',
+		common: {
+			name: 'Calculated battery runtime remaining',
+			type: 'number',
+			role: 'value',
+			unit: 'min',
+			min: 0,
+			read: true,
+			write: false,
+			desc: 'Minutes until the battery is empty, calculated by the adapter while running on battery; empty without a forecast.',
+		},
+	},
+	{
+		id: 'battery.runtimeWarning',
+		common: {
+			name: 'Low battery runtime warning',
+			type: 'boolean',
+			role: 'indicator.lowbat',
+			read: true,
+			write: false,
+			desc: 'On at 30 calculated minutes or less; off again at 36 or more, on grid power or without a forecast.',
+		},
+	},
 ];
 
 export const POWER_STATES: readonly TelemetryStateDef[] = [

@@ -84,6 +84,8 @@ All states are **read-only**.
 | `battery.soc` | `number %` | Battery state of charge |
 | `battery.dischargeRemaining` | `number min` | Estimated minutes until empty at the current load |
 | `battery.chargeRemaining` | `number min` | Estimated minutes until fully charged; 0 when not charging |
+| `battery.runtimeRemaining` | `number min` | Minutes until empty, calculated by the adapter while running on battery; otherwise empty |
+| `battery.runtimeWarning` | `boolean` | Warning based on the calculated runtime, see the UPS caveat below |
 
 ### `power`
 | State | Type | Description |
@@ -122,6 +124,8 @@ All states are **read-only**.
 This adapter reads from the **BLUETTI cloud**, so it depends on your internet connection and BLUETTI's servers being reachable.
 
 A cloud-only adapter **cannot prove a grid outage on its own**. It can only expose evidence — stale telemetry, cloud/device reachability, and repeated polling failures. For reliable power-outage automations, combine these states with at least one **local** signal, such as a router/ping check, a smart meter, a Shelly/energy meter, or a dedicated UPS signal.
+
+The adapter calculates `battery.runtimeRemaining` and `battery.runtimeWarning` itself, only for the Elite 30 V2 and only while it runs on battery (`power.gridInput` = 0); otherwise they are empty and `false`. The calculation needs three fresh polls within 20 minutes. The warning turns on at 30 minutes or less and off at 36 minutes or more. It needs an internet connection that survives the outage and a poll interval of at most 300 s; with a longer interval it comes too late or not at all. A failed poll empties the runtime and sets the warning to `false`, so `false` is not an all-clear. The battery figures behind the calculation come from the manual and have not been measured yet.
 
 ## 🛠️ Development
 
