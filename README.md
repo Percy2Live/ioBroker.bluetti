@@ -102,13 +102,13 @@ All states are **read-only**.
 |---|---|---|
 | `health.outageSuspected` | `boolean` | Conservative outage-suspicion trigger |
 | `health.consecutiveFailures` | `number` | Consecutive polling failures |
-| `health.authFailed` | `boolean` | Whether the last failure was an authentication problem |
+| `health.authFailed` | `boolean` | BLUETTI permanently rejects the login and you need to log in again; not set for a short rejection |
 
 ### `status`
 | State | Type | Description |
 |---|---|---|
 | `status.lastUpdate` | `string` | Timestamp of the last successful poll |
-| `status.lastError` | `string` | Last sanitized error message |
+| `status.lastError` | `string` | Last sanitized error message; while `health.authFailed` is set, it asks you to log in again in the adapter settings |
 
 ## ⚙️ Configuration
 

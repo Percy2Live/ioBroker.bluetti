@@ -1,20 +1,20 @@
 /* eslint-disable jsdoc/require-jsdoc */
 
-import type { BluettiCloudErrorKind } from './bluetti-cloud-provider';
-import type { BluettiPollingPolicy } from './bluetti-polling-policy';
+import type { BluettiPollErrorKind, BluettiPollingPolicy } from './bluetti-polling-policy';
 
 export interface BluettiPollRunnerOptions<THandle = unknown> {
 	// Perform a single poll; resolve on success, throw on failure.
 	runPoll: () => Promise<void>;
-	// Map a thrown error to a cloud error kind for the policy and reporting.
-	classifyError: (error: unknown) => BluettiCloudErrorKind;
+	// Map a thrown error to a poll error kind for the policy and reporting.
+	classifyError: (error: unknown) => BluettiPollErrorKind;
 	policy: BluettiPollingPolicy;
 	// Schedule the next tick. Inject an adapter-tracked timer (adapter.setTimeout)
 	// so shutdown cancels it and no plain setTimeout leaks into the adapter.
 	setTimer: (callback: () => void, delayMs: number) => THandle;
 	clearTimer: (handle: THandle) => void;
 	onSuccess?: () => void | Promise<void>;
-	onFailure?: (kind: BluettiCloudErrorKind, error: unknown) => void | Promise<void>;
+	// Method syntax on purpose: a callback typed for the cloud error kinds only stays assignable.
+	onFailure?(kind: BluettiPollErrorKind, error: unknown): void | Promise<void>;
 	// Hard ceiling for a single poll cycle (poll plus success/failure handling).
 	// A cycle that does not settle within this window — a hung request or a
 	// stalled state write — is abandoned and treated as a 'timeout' failure, so
@@ -53,7 +53,7 @@ export class BluettiPollRunner<THandle = unknown> {
 	}
 
 	// Stop the loop and cancel any pending timer. An in-flight poll finishes but
-	// does not reschedule.
+	// neither reports its result nor reschedules.
 	public stop(): void {
 		this.active = false;
 		if (this.timer !== undefined) {
@@ -106,8 +106,10 @@ export class BluettiPollRunner<THandle = unknown> {
 				// and the cycle promise may never settle. Record a timeout so
 				// backoff applies, then abandon it and reschedule. onFailure is
 				// fire-and-forget here so a stalled state write cannot re-wedge us.
-				this.options.policy.recordFailure('timeout');
-				void this.options.onFailure?.('timeout', new Error('BLUETTI poll cycle timed out'));
+				if (this.active) {
+					this.options.policy.recordFailure('timeout');
+					void this.options.onFailure?.('timeout', new Error('BLUETTI poll cycle timed out'));
+				}
 				reschedule();
 			}, timeoutMs);
 		}
@@ -120,9 +122,16 @@ export class BluettiPollRunner<THandle = unknown> {
 	private async runCycle(): Promise<void> {
 		try {
 			await this.options.runPoll();
+			// A stopped loop must not overwrite what its successor reports.
+			if (!this.active) {
+				return;
+			}
 			this.options.policy.recordSuccess();
 			await this.options.onSuccess?.();
 		} catch (error) {
+			if (!this.active) {
+				return;
+			}
 			const kind = this.options.classifyError(error);
 			this.options.policy.recordFailure(kind);
 			await this.options.onFailure?.(kind, error);

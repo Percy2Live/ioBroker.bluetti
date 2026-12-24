@@ -44,16 +44,19 @@ export type BluettiStoredTokenProviderErrorReason =
 export class BluettiStoredTokenProviderError extends Error {
 	public readonly reason: BluettiStoredTokenProviderErrorReason;
 	public readonly cause?: unknown;
+	/** Class of the failed refresh; set for 'refresh_failed' and 'refresh_throttled'. */
+	public readonly refreshFailureClass?: BluettiRefreshFailureClass;
 
 	public constructor(
 		reason: BluettiStoredTokenProviderErrorReason,
 		message: string,
-		options: { cause?: unknown } = {},
+		options: { cause?: unknown; refreshFailureClass?: BluettiRefreshFailureClass } = {},
 	) {
 		super(redactSensitiveText(message));
 		this.name = 'BluettiStoredTokenProviderError';
 		this.reason = reason;
 		this.cause = options.cause;
+		this.refreshFailureClass = options.refreshFailureClass;
 	}
 }
 
@@ -69,6 +72,7 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 	private tokenExpired = false;
 	private lastRefreshFailureAt?: number;
 	private lastRefreshRetryDelayMs?: number;
+	private lastRefreshFailureClass?: BluettiRefreshFailureClass;
 
 	public constructor(options: BluettiStoredTokenProviderOptions) {
 		this.now = options.now ?? Date.now;
@@ -109,6 +113,7 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 			this.tokenExpired = false;
 			this.lastRefreshFailureAt = undefined;
 			this.lastRefreshRetryDelayMs = undefined;
+			this.lastRefreshFailureClass = undefined;
 			await this.persistTokenCallback(refreshedToken, stringifyToken(refreshedToken));
 
 			return refreshedToken.access_token;
@@ -116,8 +121,9 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 			this.lastRefreshFailureAt = this.now();
 			// A rejected refresh token needs a long backoff; a transient error only skips
 			// the next poll (#178). The class decides how long assertRefreshAllowed throttles.
-			this.lastRefreshRetryDelayMs =
-				classifyRefreshFailure(error) === 'auth' ? this.authRetryDelayMs : this.transientRetryDelayMs;
+			const failureClass = classifyRefreshFailure(error);
+			this.lastRefreshFailureClass = failureClass;
+			this.lastRefreshRetryDelayMs = failureClass === 'auth' ? this.authRetryDelayMs : this.transientRetryDelayMs;
 			// Surface the underlying reason exactly once per real attempt (throttled polls do
 			// not reach this catch), so the original error is visible in the log even though
 			// status.lastError is later overwritten by the throttle message (#178).
@@ -130,7 +136,7 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 			throw new BluettiStoredTokenProviderError(
 				'refresh_failed',
 				`BLUETTI OAuth token refresh failed: ${extractSafeErrorMessage(error)}`,
-				{ cause: error },
+				{ cause: error, refreshFailureClass: failureClass },
 			);
 		}
 	}
@@ -184,6 +190,7 @@ export class BluettiStoredTokenProvider implements BluettiTokenProvider {
 			throw new BluettiStoredTokenProviderError(
 				'refresh_throttled',
 				'BLUETTI OAuth token refresh is throttled after a recent failure',
+				{ refreshFailureClass: this.lastRefreshFailureClass },
 			);
 		}
 	}

@@ -55,6 +55,55 @@ describe('BluettiPollingPolicy', () => {
 		expect(policy.nextDelayMs()).to.equal(30_000);
 	});
 
+	it('reports auth failure after three rejected polls over 30 minutes', () => {
+		let clock = 0;
+		const policy = new BluettiPollingPolicy({ basePollIntervalMs: 30_000, now: () => clock });
+		const rejectAt = (minute: number): boolean => {
+			clock = minute * 60_000;
+			policy.recordFailure('auth_rejected');
+			return policy.health().authFailed;
+		};
+
+		// Three in less than 30 minutes are not enough; a network failure in between
+		// neither counts nor restarts the count.
+		expect([rejectAt(0), rejectAt(10)]).to.deep.equal([false, false]);
+		policy.recordFailure('network');
+		expect(rejectAt(29)).to.equal(false);
+		expect(rejectAt(30)).to.equal(true);
+		expect(policy.health().outageSuspected).to.equal(false);
+		expect(policy.health().consecutiveFailures).to.equal(0);
+		expect(policy.nextDelayMs()).to.equal(30_000);
+
+		// Two more than 30 minutes apart are not enough either.
+		policy.recordSuccess();
+		expect([rejectAt(40), rejectAt(80)]).to.deep.equal([false, false]);
+
+		// A success in between starts the count again.
+		policy.recordSuccess();
+		expect([rejectAt(90), rejectAt(130)]).to.deep.equal([false, false]);
+		expect(rejectAt(131)).to.equal(true);
+	});
+
+	it('keeps the auth failure during a cloud outage', () => {
+		const policy = new BluettiPollingPolicy({ basePollIntervalMs: 30_000, outageThreshold: 3 });
+
+		policy.recordFailure('auth');
+		policy.recordFailure('timeout');
+		policy.recordFailure('network');
+		policy.recordFailure('http');
+		expect(policy.health()).to.include({
+			authFailed: true,
+			outageSuspected: true,
+			outageReason: 'auth_failed',
+			consecutiveFailures: 3,
+		});
+
+		policy.recordFailure('auth_rejected');
+		expect(policy.health().authFailed).to.equal(true);
+		policy.recordSuccess();
+		expect(policy.health().authFailed).to.equal(false);
+	});
+
 	it('recovers to the base interval and clears error state after success', () => {
 		const policy = new BluettiPollingPolicy({ basePollIntervalMs: 30_000 });
 		policy.recordFailure('timeout');

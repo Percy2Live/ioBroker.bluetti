@@ -19,7 +19,12 @@ import {
 } from './lib/bluetti-oauth-flow';
 import { BluettiOAuthTokenClient } from './lib/bluetti-oauth-token-client';
 import { BluettiPollRunner } from './lib/bluetti-poll-runner';
-import { BluettiPollingPolicy, MIN_POLL_INTERVAL_MS, type BluettiPollingHealth } from './lib/bluetti-polling-policy';
+import {
+	BluettiPollingPolicy,
+	MIN_POLL_INTERVAL_MS,
+	type BluettiPollErrorKind,
+	type BluettiPollingHealth,
+} from './lib/bluetti-polling-policy';
 import {
 	BluettiStoredTokenProvider,
 	BluettiStoredTokenProviderError,
@@ -65,6 +70,8 @@ const TOKEN_STATE_ID = 'auth.tokenJson';
 // aborted. If a request or state write hangs past this, the runner abandons the cycle
 // and reschedules, so a single stuck poll can never permanently stop polling. See #171.
 const POLL_WATCHDOG_MS = 120_000;
+
+const RELOGIN_HINT = 'BLUETTI login is no longer valid. Please log in again in the adapter settings.';
 
 class Bluetti extends utils.Adapter {
 	private oauthFlow?: BluettiOAuthFlow;
@@ -200,6 +207,8 @@ class Bluetti extends utils.Adapter {
 			86_400_000,
 		);
 		const policy = new BluettiPollingPolicy({ basePollIntervalMs: pollIntervalMs });
+		// One re-login warning per auth failure phase.
+		let reloginWarned = false;
 
 		this.pollRunner = new BluettiPollRunner<ioBroker.Timeout | undefined>({
 			policy,
@@ -213,10 +222,11 @@ class Bluetti extends utils.Adapter {
 				// An absent product is itself an empty response: hold last values and flag stale.
 				this.lastSnapshotHeld = product ? !(await this.writeTelemetry(product)) : true;
 			},
-			classifyError: error => (error instanceof BluettiCloudProviderError ? error.kind : 'network'),
+			classifyError: classifyPollError,
 			setTimer: (callback, delayMs) => this.setTimeout(callback, delayMs),
 			clearTimer: handle => this.clearTimeout(handle),
 			onSuccess: async () => {
+				reloginWarned = false;
 				this.lastApiStatus = 'ok';
 				await this.setState('info.connection', true, true);
 				await this.setState('status.lastUpdate', new Date().toISOString(), true);
@@ -226,7 +236,17 @@ class Bluetti extends utils.Adapter {
 			onFailure: async (kind, error) => {
 				this.lastApiStatus = kind;
 				await this.setState('info.connection', false, true);
-				await this.setState('status.lastError', `${kind}: ${extractSafeErrorMessage(error)}`, true);
+				const cause = extractSafeErrorMessage(error);
+				let lastError = `${kind}: ${cause}`;
+				// Stays up through cloud outages; only a successful poll or a new login ends it.
+				if (policy.health().authFailed) {
+					lastError = `auth: ${RELOGIN_HINT} (${cause})`;
+					if (!reloginWarned) {
+						reloginWarned = true;
+						this.log.warn(RELOGIN_HINT);
+					}
+				}
+				await this.setState('status.lastError', lastError, true);
 				await this.writeHealth(policy.health());
 			},
 		});
@@ -552,6 +572,22 @@ function readCallbackQuery(payload: unknown): Record<string, unknown> {
 	const message = readObject(payload);
 	const query = message.query;
 	return isObject(query) ? query : message;
+}
+
+// A rejected poll is not yet an invalid login: only a rejected refresh or a missing token is.
+function classifyPollError(error: unknown): BluettiPollErrorKind {
+	if (error instanceof BluettiCloudProviderError) {
+		return error.kind === 'auth' ? 'auth_rejected' : error.kind;
+	}
+	if (
+		error instanceof BluettiStoredTokenProviderError &&
+		(error.refreshFailureClass === 'auth' ||
+			error.reason === 'missing_token' ||
+			error.reason === 'missing_refresh_token')
+	) {
+		return 'auth';
+	}
+	return 'network';
 }
 
 function readObject(value: unknown): Record<string, unknown> {

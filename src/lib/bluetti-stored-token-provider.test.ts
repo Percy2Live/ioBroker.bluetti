@@ -394,6 +394,25 @@ describe('BluettiStoredTokenProvider', () => {
 		}
 	});
 
+	it('carries the class of the failed refresh, also while throttled', async () => {
+		for (const [reason, failureClass] of [
+			['oauth_error', 'auth'],
+			['network_error', 'transient'],
+		]) {
+			const provider = new BluettiStoredTokenProvider({
+				oauthTokenJson: nearExpiryTokenJson(),
+				now: () => 1_000_000,
+				refreshToken: () => Promise.reject(Object.assign(new Error('refresh failed'), { reason })),
+				persistToken: () => Promise.resolve(),
+			});
+
+			for (const providerReason of ['refresh_failed', 'refresh_throttled']) {
+				const error = await expectRejection(provider.getAccessToken());
+				expect(error).to.include({ reason: providerReason, refreshFailureClass: failureClass });
+			}
+		}
+	});
+
 	it('reports each real refresh failure once, but not on throttled polls (#178)', async () => {
 		let now = 1_000_000;
 		const failures: unknown[] = [];

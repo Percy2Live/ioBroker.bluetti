@@ -77,17 +77,44 @@ interface SimulatedCloud {
 	stop(): void;
 }
 
+const HINT = 'BLUETTI login is no longer valid. Please log in again in the adapter settings.';
+
+function jsonReply(body: unknown, status = 200): Promise<Response> {
+	return Promise.resolve(
+		new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }),
+	);
+}
+
+interface CloudOptions {
+	// Answers or fails a request itself; undefined keeps the simulated answer.
+	override?: (url: string) => Promise<Response> | undefined;
+	// Replaces fields of the stored login.
+	stored?: Record<string, unknown>;
+}
+
+function stateOf(cloud: SimulatedCloud, id: string): unknown {
+	return cloud.database.getState(`bluetti.0.${id}`)?.val;
+}
+
+function hintWarnings(cloud: SimulatedCloud): number {
+	return cloud.adapter.log.warn.getCalls().filter(call => String(call.args[0]).includes(HINT)).length;
+}
+
 // Starts the adapter against a simulated BLUETTI cloud. `answers` are the msgCodes of the
 // successive /deviceStates requests; once the list is used up every request is accepted.
 // The retry pauses run at once, the poll watchdog never, and the next poll only when the
 // test calls the function returned by nextPoll().
-async function startWithSimulatedCloud(answers: number[]): Promise<SimulatedCloud> {
+async function startWithSimulatedCloud(answers: number[], options: CloudOptions = {}): Promise<SimulatedCloud> {
 	const reply = (body: unknown): Promise<Response> =>
 		Promise.resolve(new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } }));
 	const stateList = [{ fnCode: 'SOC', fnValue: '55' }];
 	const device = { sn: 'BX-123456', online: '1', isBindByCurUser: '1', stateList };
 	const fetchStub = sinon.stub(globalThis, 'fetch').callsFake(input => {
 		const url = input instanceof Request ? input.url : input.toString();
+		const overridden = options.override?.(url);
+		if (overridden) {
+			return overridden;
+		}
 		if (url.includes('/oauth2/token')) {
 			return reply({ access_token: 'FAKE_NEW_ACCESS', refresh_token: 'FAKE_NEW_REFRESH', expires_in: 3600 });
 		}
@@ -113,6 +140,7 @@ async function startWithSimulatedCloud(answers: number[]): Promise<SimulatedClou
 			refresh_token: 'FAKE_OLD_REFRESH',
 			created_at: Math.floor(Date.now() / 1000) - 1834,
 			expires_in: 2_678_391,
+			...options.stored,
 		}),
 		ack: true,
 	});
@@ -177,6 +205,127 @@ describe('Bluetti adapter lifecycle', () => {
 			expect(allLines.filter(line => line.includes('api 805'))).to.have.length(1);
 		} finally {
 			cloud.stop();
+		}
+	});
+
+	it('reports a rejected refresh as auth failure with a re-login hint', async () => {
+		const cloud = await startWithSimulatedCloud([805], {
+			override: url => (url.includes('/oauth2/token') ? jsonReply({ error: 'invalid_grant' }, 400) : undefined),
+		});
+		try {
+			let poll = await cloud.nextPoll();
+			for (const attempt of ['rejected', 'throttled']) {
+				expect(stateOf(cloud, 'health.authFailed'), attempt).to.equal(true);
+				expect(stateOf(cloud, 'health.outageReason'), attempt).to.equal('auth_failed');
+				expect(stateOf(cloud, 'health.outageSuspected'), attempt).to.equal(false);
+				expect(stateOf(cloud, 'status.lastError'), attempt).to.match(new RegExp(`^auth: ${HINT} \\(.+\\)$`));
+				poll();
+				poll = await cloud.nextPoll();
+			}
+			expect(stateOf(cloud, 'status.lastError')).to.include('throttled');
+			expect(hintWarnings(cloud)).to.equal(1);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('reports a missing refresh token as auth failure', async () => {
+		const cloud = await startWithSimulatedCloud([805], { stored: { refresh_token: undefined } });
+		try {
+			await cloud.nextPoll();
+
+			expect(stateOf(cloud, 'health.authFailed')).to.equal(true);
+			expect(stateOf(cloud, 'status.lastError')).to.include(HINT);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('keeps an unreachable cloud a cloud outage and holds the last values', async () => {
+		let down = false;
+		const cloud = await startWithSimulatedCloud([], {
+			override: () => (down ? Promise.reject(new TypeError('fetch failed')) : undefined),
+		});
+		try {
+			let poll = await cloud.nextPoll();
+			expect(stateOf(cloud, 'battery.soc')).to.equal(55);
+
+			down = true;
+			for (let failure = 0; failure < 3; failure++) {
+				poll();
+				poll = await cloud.nextPoll();
+				expect(stateOf(cloud, 'health.authFailed')).to.equal(false);
+			}
+			expect(stateOf(cloud, 'health.outageReason')).to.equal('consecutive_failures');
+			expect(stateOf(cloud, 'status.lastError')).to.match(/^network: /);
+			expect(stateOf(cloud, 'battery.soc')).to.equal(55);
+			expect(hintWarnings(cloud)).to.equal(0);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('does not report an auth failure when the refresh fails on the network', async () => {
+		const cloud = await startWithSimulatedCloud([805], {
+			override: url =>
+				url.includes('/oauth2/token') ? Promise.reject(new TypeError('fetch failed')) : undefined,
+		});
+		try {
+			let poll = await cloud.nextPoll();
+			for (const attempt of ['failed', 'throttled']) {
+				expect(stateOf(cloud, 'health.authFailed'), attempt).to.equal(false);
+				expect(stateOf(cloud, 'status.lastError'), attempt).to.match(/^network: /);
+				poll();
+				poll = await cloud.nextPoll();
+			}
+			expect(stateOf(cloud, 'status.lastError')).to.include('throttled');
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('warns once per auth failure phase of repeatedly rejected polls', async () => {
+		// A rejected poll consumes four answers; the clock advances 15 minutes per poll.
+		let now = Date.now();
+		const clock = sinon.stub(Date, 'now').callsFake(() => now);
+		const rejectedPolls = (polls: number): number[] => new Array<number>(polls * 4).fill(805);
+		const answers = rejectedPolls(3);
+		let down = false;
+		const cloud = await startWithSimulatedCloud(answers, {
+			override: () => (down ? Promise.reject(new TypeError('fetch failed')) : undefined),
+		});
+		try {
+			let poll = await cloud.nextPoll();
+			const runNextPoll = async (): Promise<void> => {
+				now += 15 * 60_000;
+				poll();
+				poll = await cloud.nextPoll();
+			};
+			expect(stateOf(cloud, 'health.authFailed')).to.equal(false);
+			expect(stateOf(cloud, 'status.lastError')).to.match(/^auth_rejected: /);
+			await runNextPoll();
+			await runNextPoll();
+			expect(stateOf(cloud, 'health.authFailed')).to.equal(true);
+			expect(stateOf(cloud, 'status.lastError')).to.include(HINT);
+
+			down = true;
+			await runNextPoll();
+			expect(stateOf(cloud, 'status.lastError')).to.include(HINT);
+
+			down = false;
+			await runNextPoll();
+			expect(stateOf(cloud, 'health.authFailed')).to.equal(false);
+			expect(stateOf(cloud, 'status.lastError')).to.equal('');
+			expect(hintWarnings(cloud)).to.equal(1);
+
+			answers.push(...rejectedPolls(3));
+			await runNextPoll();
+			await runNextPoll();
+			await runNextPoll();
+			expect(hintWarnings(cloud)).to.equal(2);
+		} finally {
+			cloud.stop();
+			clock.restore();
 		}
 	});
 
