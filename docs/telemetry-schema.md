@@ -23,6 +23,8 @@ section "Verified Elite 30 V2 payload").
 | `health.outageReason` | — | v0.5 | derived | — | `auth_failed` \| `consecutive_failures` \| `stale_telemetry` \| `''` |
 | `battery.dischargeRemaining` | `min` | v0.3 | yes | `DsgFullTime` | Minutes to empty at current load |
 | `battery.chargeRemaining` | `min` | v0.3 | yes | `ChgFullTime` | Minutes to full; 0 when not charging |
+| `battery.runtimeRemaining` | `min` | — | derived | — | Calculated by the adapter while on battery; empty without a forecast |
+| `battery.runtimeWarning` | — | — | derived | — | On at 30 min or less; off at 36 min or more, on grid power or without a forecast |
 | `power.acOutputActive` | — | v0.3 | yes | `SetCtrlAc` | AC output on/off, read-only status |
 | `power.dcOutputActive` | — | v0.3 | yes | `SetCtrlDc` | DC output on/off, read-only status |
 | `power.acEco` | — | v0.3 | yes | `SetACECO` | AC ECO mode, read-only status |
