@@ -168,7 +168,10 @@
     "pollInterval": 300,
     "oauthClientId": "",
     "oauthClientSecret": "",
-    "deviceSerial": ""
+    "deviceSerial": "",
+    "dischargeStart": "",
+    "dischargeEnd": "",
+    "dischargeMinSoc": 30
   },
   "objects": [],
   "instanceObjects": [

@@ -8,6 +8,9 @@ declare global {
 			oauthClientId?: string;
 			oauthClientSecret?: string;
 			deviceSerial?: string;
+			dischargeStart?: string;
+			dischargeEnd?: string;
+			dischargeMinSoc?: number;
 		}
 	}
 }

@@ -6,5 +6,10 @@
 	"authenticateWithBluetti": "Autenticati con BLUETTI",
 	"deviceSelection": "Dispositivo BLUETTI",
 	"deviceSelectionHelp": "Seleziona il dispositivo da interrogare. Richiede un’autenticazione preventiva.",
-	"deviceSelectionHint": "Autenticati prima per caricare l'elenco dei dispositivi."
+	"deviceSelectionHint": "Autenticati prima per caricare l'elenco dei dispositivi.",
+	"dischargeHint": "Compila questi campi solo se la stazione si scarica secondo un programma. Riporta i valori dell'app BLUETTI. Senza programma, lascia vuoti gli orari.",
+	"dischargeStart": "Scarica programmata: inizio",
+	"dischargeEnd": "Scarica programmata: fine",
+	"dischargeTimeHelp": "HH:MM, ora locale dell'host ioBroker",
+	"dischargeMinSoc": "Scarica programmata: livello di carica minimo (%)"
 }

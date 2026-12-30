@@ -17,6 +17,36 @@ const WARNING_ON_MINUTES = 30;
 const WARNING_OFF_MINUTES = 36;
 
 const SUPPORTED_MODEL_PREFIX = 'EL30V2';
+// Without a discharge schedule only this mode proves that 0 W grid input is an outage.
+const STANDARD_UPS_MODE = 'workmode_1';
+
+const TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Daily window in local time: minutes after midnight, with the start and without the end. */
+export interface DischargeSchedule {
+	startMinute: number;
+	endMinute: number;
+	/** State of charge in percent down to which the station discharges as scheduled. */
+	minSoc: number;
+}
+
+// Reads the settings: null without both times, an Error for an incomplete or invalid entry.
+export function parseDischargeSchedule(start: unknown, end: unknown, minSoc: unknown): DischargeSchedule | null {
+	const startText = readTime(start);
+	const endText = readTime(end);
+	if (startText === '' && endText === '') {
+		return null;
+	}
+	const startMinute = parseMinute('start', startText);
+	const endMinute = parseMinute('end', endText);
+	if (startMinute === endMinute) {
+		throw new Error('start and end time are the same');
+	}
+	if (typeof minSoc !== 'number' || !(minSoc >= 0 && minSoc <= 100)) {
+		throw new Error('the lower state of charge must be a number from 0 to 100');
+	}
+	return { startMinute, endMinute, minSoc };
+}
 
 export interface RuntimePoll {
 	/** Time of the poll in ms since epoch. */
@@ -49,6 +79,15 @@ interface PowerReading {
 export class BluettiRuntimeForecaster {
 	private loadSamples: LoadSample[] = [];
 	private warning = false;
+	// Set once an outage is detected; only grid input ends it.
+	private outage = false;
+	private readonly schedule: DischargeSchedule | null;
+	/** True while the missing discharge schedule rules out a forecast outside standard UPS mode. */
+	public scheduleMissing = false;
+
+	public constructor(schedule: DischargeSchedule | null = null) {
+		this.schedule = schedule;
+	}
 
 	public update(poll: RuntimePoll): RuntimeForecast {
 		const remainingMinutes = this.estimateMinutes(poll);
@@ -71,7 +110,17 @@ export class BluettiRuntimeForecaster {
 		this.loadSamples = this.loadSamples.slice(-LOAD_SAMPLE_COUNT);
 
 		const supported = poll.model?.trim().startsWith(SUPPORTED_MODEL_PREFIX) === true;
-		if (!supported || reading.gridInput !== 0 || outputWatts <= 0) {
+		const standardUps = poll.values?.['device.workMode'] === STANDARD_UPS_MODE;
+		this.scheduleMissing = supported && this.schedule === null && !standardUps;
+		if (reading.gridInput !== 0) {
+			this.outage = false;
+			return null;
+		}
+		if (!supported || outputWatts <= 0) {
+			return null;
+		}
+		this.outage ||= this.schedule === null ? standardUps : isUnscheduled(this.schedule, poll.at, reading.soc);
+		if (!this.outage) {
 			return null;
 		}
 		const recent = this.loadSamples.filter(sample => poll.at - sample.at <= MAX_LOAD_SAMPLE_AGE_MS);
@@ -88,6 +137,32 @@ export class BluettiRuntimeForecaster {
 			(100 * (loadWatts + SELF_CONSUMPTION_W));
 		return Math.max(0, Math.floor(minutes));
 	}
+}
+
+// A missing time is empty; a value that is no text never matches the time format.
+function readTime(value: unknown): string {
+	const time = value ?? '';
+	return typeof time === 'string' ? time.trim() : JSON.stringify(time);
+}
+
+function parseMinute(name: string, time: string): number {
+	const match = TIME_PATTERN.exec(time);
+	if (!match) {
+		throw new Error(`the ${name} time must be HH:MM`);
+	}
+	return Number(match[1]) * 60 + Number(match[2]);
+}
+
+// Whether running on battery at this time and charge is not what the schedule does:
+// outside the window, or inside it once the lower state of charge is reached.
+function isUnscheduled({ startMinute, endMinute, minSoc }: DischargeSchedule, at: number, soc: number): boolean {
+	const date = new Date(at);
+	const minute = date.getHours() * 60 + date.getMinutes();
+	const inWindow =
+		startMinute < endMinute
+			? minute >= startMinute && minute < endMinute
+			: minute >= startMinute || minute < endMinute;
+	return !inWindow || soc <= minSoc;
 }
 
 // Returns the values the forecast needs, or null unless all of them are finite numbers.

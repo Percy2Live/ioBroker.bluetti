@@ -15,11 +15,16 @@ import { MockDatabase } from '@iobroker/testing';
 import { mockAdapterCore } from '@iobroker/testing/build/tests/unit/mocks/mockAdapterCore';
 import type { MockAdapter } from '@iobroker/testing/build/tests/unit/mocks/mockAdapter';
 
+import { BluettiRuntimeForecaster } from './lib/bluetti-runtime-forecast';
+
 interface TestConfig {
 	deviceSerial?: string;
 	pollInterval?: number;
 	oauthClientId?: string;
 	oauthClientSecret?: string;
+	dischargeStart?: string;
+	dischargeEnd?: string;
+	dischargeMinSoc?: number;
 }
 
 // Instantiate the real Bluetti adapter class against a fresh mock DB. main.ts is
@@ -90,6 +95,18 @@ interface CloudOptions {
 	override?: (url: string) => Promise<Response> | undefined;
 	// Replaces fields of the stored login.
 	stored?: Record<string, unknown>;
+	// Model named by the device list; the device states never carry one.
+	model?: string;
+	// Replaces fields of the device in each /deviceStates answer.
+	reading?: () => Record<string, unknown>;
+	// States that exist before the adapter starts, by id without the namespace.
+	states?: Record<string, string | number | boolean>;
+	// Adapter settings on top of the device and the poll interval.
+	settings?: TestConfig;
+	// Working mode of the runtime forecast readings that name none.
+	mode?: string;
+	// Clock at the first poll of the runtime forecast tests.
+	startAt?: number;
 }
 
 function stateOf(cloud: SimulatedCloud, id: string): unknown {
@@ -118,11 +135,14 @@ async function startWithSimulatedCloud(answers: number[], options: CloudOptions 
 		if (url.includes('/oauth2/token')) {
 			return reply({ access_token: 'FAKE_NEW_ACCESS', refresh_token: 'FAKE_NEW_REFRESH', expires_in: 3600 });
 		}
-		const msgCode = url.includes('/deviceStates') ? (answers.shift() ?? 0) : 0;
-		return reply({ msgCode, data: [device] });
+		if (url.includes('/deviceStates')) {
+			return reply({ msgCode: answers.shift() ?? 0, data: [{ ...device, ...options.reading?.() }] });
+		}
+		return reply({ msgCode: 0, data: [{ ...device, model: options.model }] });
 	});
 
-	const { adapter, database } = createAdapter({ deviceSerial: 'BX-123456', pollInterval: 300 });
+	const config = { deviceSerial: 'BX-123456', pollInterval: 300, ...options.settings };
+	const { adapter, database } = createAdapter(config);
 	let scheduled: (() => void) | undefined;
 	Object.assign(adapter, {
 		setTimeout: (callback: () => void, delayMs: number) => {
@@ -144,6 +164,9 @@ async function startWithSimulatedCloud(answers: number[], options: CloudOptions 
 		}),
 		ack: true,
 	});
+	for (const [id, val] of Object.entries(options.states ?? {})) {
+		database.publishState(`bluetti.0.${id}`, { val, ack: true });
+	}
 	await adapter.readyHandler!();
 
 	return {
@@ -166,7 +189,295 @@ async function startWithSimulatedCloud(answers: number[], options: CloudOptions 
 	};
 }
 
+// One poll of the runtime forecast tests: on battery unless `grid` is above 0, held
+// when `offline`, and a network error when null.
+type Reading = { soc: number; grid?: number; offline?: boolean; mode?: string } | null;
+
+function deviceReading(reading: Reading): Record<string, unknown> {
+	const values = {
+		SOC: reading?.soc,
+		GridAllTotalPower: reading?.grid ?? 0,
+		ACLoadAllTotalPower: 250,
+		DCLoadAllTotalPower: 0,
+		PVAllTotalPower: 0,
+		SetCtrlWorkMode: reading?.mode ?? 'workmode_1',
+	};
+	const stateList = Object.entries(values).map(([fnCode, value]) => ({ fnCode, fnValue: String(value) }));
+	return reading?.offline ? { online: '0', stateList: [] } : { stateList };
+}
+
+// Starts the adapter and runs three polls on grid power, 5 minutes apart. poll() runs
+// the next one and returns the runtime and the warning it left behind.
+async function startForecast(
+	options: CloudOptions = {},
+): Promise<SimulatedCloud & { poll(reading: Reading): Promise<unknown[]> }> {
+	const onGrid = { soc: 80, grid: 250 };
+	let current: Reading = onGrid;
+	let now = options.startAt ?? Date.now();
+	const clock = sinon.stub(Date, 'now').callsFake(() => now);
+	const cloud = await startWithSimulatedCloud([], {
+		model: 'EL30V2-EL30V2',
+		reading: () => deviceReading(current && { mode: options.mode, ...current }),
+		...options,
+		override: url =>
+			current === null && url.includes('/deviceStates')
+				? Promise.reject(new TypeError('fetch failed'))
+				: options.override?.(url),
+	});
+	let scheduled = await cloud.nextPoll();
+	const poll = async (reading: Reading): Promise<unknown[]> => {
+		current = reading;
+		now += 5 * 60_000;
+		scheduled();
+		scheduled = await cloud.nextPoll();
+		return [stateOf(cloud, 'battery.runtimeRemaining'), stateOf(cloud, 'battery.runtimeWarning')];
+	};
+	await poll(onGrid);
+	await poll(onGrid);
+	return {
+		...cloud,
+		poll,
+		stop(): void {
+			cloud.stop();
+			clock.restore();
+		},
+	};
+}
+
+function writesOf(cloud: SimulatedCloud, id: string): unknown[] {
+	return cloud.adapter.setState
+		.getCalls()
+		.filter(call => call.args[0] === id)
+		.map(call => call.args[1] as unknown);
+}
+
+// Local time on a day without a daylight saving change.
+function time(hours: number, minutes = 0, seconds = 0): number {
+	return new Date(2026, 11, 27, hours, minutes, seconds).getTime();
+}
+
+// Log lines of one level that mention the discharge schedule.
+function scheduleLogs(cloud: SimulatedCloud, level: 'info' | 'warn'): string[] {
+	const lines = cloud.adapter.log[level].getCalls().map(call => String(call.args[0]));
+	return lines.filter(line => line.includes('discharge schedule'));
+}
+
+// Starts at `startAt` with a schedule from 02:00 to 06:00 down to 30 % outside standard
+// UPS mode, runs one poll per reading and returns all runtimes and all warnings.
+async function pollScheduled(startAt: number, readings: Reading[]): Promise<unknown[][]> {
+	const settings = { dischargeStart: '02:00', dischargeEnd: '06:00', dischargeMinSoc: 30 };
+	const cloud = await startForecast({ settings, mode: 'workmode_3', startAt });
+	try {
+		const results: unknown[][] = [];
+		for (const reading of readings) {
+			results.push(await cloud.poll(reading));
+		}
+		return [results.map(result => result[0]), results.map(result => result[1])];
+	} finally {
+		cloud.stop();
+	}
+}
+
 describe('Bluetti adapter lifecycle', () => {
+	it('stays silent during the recorded scheduled discharge', async () => {
+		const gridWatts = [0, 0, 0, 1, 0, 245, 254];
+		const readings = [67, 55, 49, 43, 37, 31, 30].map((soc, i) => ({ soc, grid: gridWatts[i] }));
+
+		// Each poll writes the warning once, so no result being true means it was never on.
+		expect(await pollScheduled(time(1, 47, 44), readings)).to.deep.equal([
+			new Array(7).fill(null),
+			new Array(7).fill(false),
+		]);
+	});
+
+	it('warns about an outage outside the discharge window', async () => {
+		const readings = [80, 72, 63, 55, 47].map(soc => ({ soc }));
+
+		// The first warning comes at 30 minutes left, so at least 15 minutes ahead of the end.
+		expect(await pollScheduled(time(14), readings)).to.deep.equal([
+			[45, 40, 34, 30, 25],
+			[false, false, false, true, true],
+		]);
+	});
+
+	it('reports an outage inside the window from the lower state of charge on', async () => {
+		const readings = [31, 30, 23, 14, 6].map(soc => ({ soc }));
+
+		expect(await pollScheduled(time(2, 15), readings)).to.deep.equal([
+			[null, 15, 10, 5, 0],
+			[false, true, true, true, true],
+		]);
+	});
+
+	it('keeps a detected outage when the window begins', async () => {
+		// The second poll is at exactly 02:00, the third one fails.
+		const readings = [{ soc: 79 }, { soc: 71 }, null, { soc: 54 }, { soc: 54, grid: 250 }, { soc: 50 }];
+
+		expect(await pollScheduled(time(1, 40), readings)).to.deep.equal([
+			[44, 39, null, 29, null, null],
+			[false, false, false, true, false, false],
+		]);
+	});
+
+	it('asks once for the discharge schedule and ignores an unusable entry', async () => {
+		const entries: TestConfig[] = [
+			{},
+			{ dischargeStart: '02:00', dischargeEnd: '', dischargeMinSoc: 30 },
+			{ dischargeStart: '25:00', dischargeEnd: '06:00', dischargeMinSoc: 30 },
+		];
+		const modes = [
+			{ mode: 'workmode_3', expected: [null, false, null, false], hints: 1 },
+			{ mode: 'workmode_1', expected: [27, true, 22, true], hints: 0 },
+		];
+
+		for (const settings of entries) {
+			for (const { mode, expected, hints } of modes) {
+				const label = `${JSON.stringify(settings)} in ${mode}`;
+				const cloud = await startForecast({ settings, mode });
+				try {
+					const results = [...(await cloud.poll({ soc: 50 })), ...(await cloud.poll({ soc: 42 }))];
+					expect(results, label).to.deep.equal(expected);
+					expect(scheduleLogs(cloud, 'info'), label).to.have.length(hints);
+					const warned = scheduleLogs(cloud, 'warn').map(line => line.split(':')[0]);
+					const ignored = settings.dischargeStart ? ['BLUETTI discharge schedule ignored'] : [];
+					expect(warned, label).to.deep.equal(ignored);
+				} finally {
+					cloud.stop();
+				}
+			}
+		}
+	});
+
+	it('writes the runtime and one warning while discharging', async () => {
+		const cloud = await startForecast();
+		try {
+			const results: unknown[][] = [];
+			for (const soc of [80, 72, 64, 56, 48, 40]) {
+				results.push(await cloud.poll({ soc }));
+			}
+
+			expect(results).to.deep.equal([
+				[45, false],
+				[40, false],
+				[35, false],
+				[30, true],
+				[25, true],
+				[21, true],
+			]);
+			const warnings = writesOf(cloud, 'battery.runtimeWarning');
+			expect(warnings).to.deep.equal([...new Array(7).fill(false), true, true, true]);
+			// Both states once at startup, then in each of the 9 polls ahead of health.*.
+			const order = cloud.adapter.setState
+				.getCalls()
+				.map(call => String(call.args[0]).replace(/^health\..*/, 'health'))
+				.filter(id => id === 'health' || id.startsWith('battery.runtime'))
+				.filter((id, index, ids) => id !== ids[index - 1]);
+			const pair = ['battery.runtimeRemaining', 'battery.runtimeWarning'];
+			expect(order).to.deep.equal([...pair, ...new Array(9).fill([...pair, 'health']).flat()]);
+			const acked = cloud.adapter.setState.getCalls().filter(call => String(call.args[0]).includes('.runtime'));
+			expect(acked.every(call => call.args[2] === true)).to.equal(true);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('writes no runtime and no warning on grid power', async () => {
+		const cloud = await startForecast();
+		try {
+			expect(await cloud.poll({ soc: 20, grid: 250 })).to.deep.equal([null, false]);
+			// One write at startup and one in each of the 4 polls.
+			expect(writesOf(cloud, 'battery.runtimeRemaining')).to.deep.equal(new Array(5).fill(null));
+			expect(writesOf(cloud, 'battery.runtimeWarning')).to.deep.equal(new Array(5).fill(false));
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('clears runtime and warning after a failed or held poll', async () => {
+		const cloud = await startForecast();
+		try {
+			expect(await cloud.poll({ soc: 50 })).to.deep.equal([27, true]);
+			expect(await cloud.poll(null)).to.deep.equal([null, false]);
+			expect(stateOf(cloud, 'status.lastError')).to.match(/^network: /);
+			expect(await cloud.poll({ soc: 49 })).to.deep.equal([26, true]);
+			expect(await cloud.poll({ soc: 49, offline: true })).to.deep.equal([null, false]);
+			expect(stateOf(cloud, 'health.telemetryFresh')).to.equal(false);
+			expect(await cloud.poll({ soc: 48 })).to.deep.equal([25, true]);
+		} finally {
+			cloud.stop();
+		}
+	});
+
+	it('keeps polling when the runtime calculation fails', async () => {
+		const cloud = await startForecast();
+		let update: sinon.SinonStub | undefined;
+		try {
+			expect(await cloud.poll({ soc: 50 })).to.deep.equal([27, true]);
+			update = sinon.stub(BluettiRuntimeForecaster.prototype, 'update').throws(new Error('broken forecast'));
+
+			expect(await cloud.poll({ soc: 49 })).to.deep.equal([null, false]);
+			const warnings = cloud.adapter.log.warn.getCalls().map(call => String(call.args[0]));
+			expect(warnings).to.deep.equal(['BLUETTI runtime forecast failed: broken forecast']);
+			expect(stateOf(cloud, 'info.connection')).to.equal(true);
+			expect(stateOf(cloud, 'health.consecutiveFailures')).to.equal(0);
+			expect(stateOf(cloud, 'health.telemetryFresh')).to.equal(true);
+
+			update.restore();
+			expect(await cloud.poll({ soc: 48 })).to.deep.equal([25, true]);
+		} finally {
+			update?.restore();
+			cloud.stop();
+		}
+	});
+
+	it('clears a stored runtime at startup and falls back to the stored model', async () => {
+		const states = {
+			'battery.runtimeRemaining': 12,
+			'battery.runtimeWarning': true,
+			'device.model': 'EL30V2-EL30V2',
+		};
+		const cases = [
+			{ serial: 'BX-123456', expected: [27, true] },
+			{ serial: 'BX-999999', expected: [null, false] },
+		];
+
+		for (const { serial, expected } of cases) {
+			const polled = sinon.spy();
+			const cloud = await startForecast({
+				model: undefined,
+				states: { ...states, 'device.serial': serial },
+				override: url => {
+					if (url.includes('/deviceStates')) {
+						polled();
+					}
+					return url.includes('/devices') ? Promise.reject(new TypeError('fetch failed')) : undefined;
+				},
+			});
+			try {
+				for (const [id, value] of [
+					['battery.runtimeRemaining', null],
+					['battery.runtimeWarning', false],
+				] as const) {
+					const first = cloud.adapter.setState.getCalls().find(call => call.args[0] === id)!;
+					expect(first.args[1], id).to.equal(value);
+					expect(first.calledBefore(polled.firstCall), id).to.equal(true);
+				}
+				expect(await cloud.poll({ soc: 50 }), serial).to.deep.equal(expected);
+			} finally {
+				cloud.stop();
+			}
+		}
+
+		// A corrupt token stops the start, but the outdated values are cleared before.
+		const cloud = await startWithSimulatedCloud([], { states: { ...states, 'auth.tokenJson': 'GARBAGE' } });
+		try {
+			expect(stateOf(cloud, 'battery.runtimeRemaining')).to.equal(null);
+			expect(stateOf(cloud, 'battery.runtimeWarning')).to.equal(false);
+		} finally {
+			cloud.stop();
+		}
+	});
+
 	it('keeps the poll successful when the same token is accepted after the pause', async () => {
 		const cloud = await startWithSimulatedCloud([805, 805]);
 		try {

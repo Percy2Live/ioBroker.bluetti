@@ -6,5 +6,10 @@
 	"authenticateWithBluetti": "Mit BLUETTI authentifizieren",
 	"deviceSelection": "BLUETTI-Gerät",
 	"deviceSelectionHelp": "Gerät für die Abfrage auswählen. Erfordert vorherige Authentifizierung.",
-	"deviceSelectionHint": "Bitte zuerst authentifizieren, um die Geräteliste zu laden."
+	"deviceSelectionHint": "Bitte zuerst authentifizieren, um die Geräteliste zu laden.",
+	"dischargeHint": "Nur ausfüllen, wenn die Station nach Zeitplan entlädt. Werte aus der BLUETTI-App übernehmen. Ohne Zeitplan die Zeiten leer lassen.",
+	"dischargeStart": "Entlade-Zeitplan: Beginn",
+	"dischargeEnd": "Entlade-Zeitplan: Ende",
+	"dischargeTimeHelp": "HH:MM, Ortszeit des ioBroker-Hosts",
+	"dischargeMinSoc": "Entlade-Zeitplan: unterer Ladestand (%)"
 }

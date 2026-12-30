@@ -6,5 +6,10 @@
 	"authenticateWithBluetti": "Authenticeren met BLUETTI",
 	"deviceSelection": "BLUETTI-apparaat",
 	"deviceSelectionHelp": "Selecteer het apparaat om te pollen. Vereist voorafgaande authenticatie.",
-	"deviceSelectionHint": "Authenticeer eerst om de apparatenlijst te laden."
+	"deviceSelectionHint": "Authenticeer eerst om de apparatenlijst te laden.",
+	"dischargeHint": "Alleen invullen als het station volgens een schema ontlaadt. Neem de waarden over uit de BLUETTI-app. Zonder schema de tijden leeg laten.",
+	"dischargeStart": "Gepland ontladen: begin",
+	"dischargeEnd": "Gepland ontladen: einde",
+	"dischargeTimeHelp": "HH:MM, lokale tijd van de ioBroker-host",
+	"dischargeMinSoc": "Gepland ontladen: ondergrens laadniveau (%)"
 }

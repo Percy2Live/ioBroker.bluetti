@@ -6,5 +6,10 @@
 	"authenticateWithBluetti": "Authenticate with BLUETTI",
 	"deviceSelection": "BLUETTI device",
 	"deviceSelectionHelp": "Select the device to poll. Requires prior authentication.",
-	"deviceSelectionHint": "Authenticate first to load your device list."
+	"deviceSelectionHint": "Authenticate first to load your device list.",
+	"dischargeHint": "Only fill in these fields if the station discharges on a schedule. Copy the values from the BLUETTI app. Without a schedule, leave the times empty.",
+	"dischargeStart": "Scheduled discharge: start",
+	"dischargeEnd": "Scheduled discharge: end",
+	"dischargeTimeHelp": "HH:MM, local time of the ioBroker host",
+	"dischargeMinSoc": "Scheduled discharge: lower state of charge (%)"
 }
