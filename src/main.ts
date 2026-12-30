@@ -19,7 +19,8 @@ import {
 } from './lib/bluetti-oauth-flow';
 import { BluettiOAuthTokenClient } from './lib/bluetti-oauth-token-client';
 import { BluettiPollRunner } from './lib/bluetti-poll-runner';
-import { BluettiRuntimeForecaster, type RuntimeForecast, type RuntimePoll } from './lib/bluetti-runtime-forecast';
+import type { DischargeSchedule, RuntimeForecast, RuntimePoll } from './lib/bluetti-runtime-forecast';
+import { BluettiRuntimeForecaster, parseDischargeSchedule } from './lib/bluetti-runtime-forecast';
 import {
 	BluettiPollingPolicy,
 	MIN_POLL_INTERVAL_MS,
@@ -75,6 +76,10 @@ const POLL_WATCHDOG_MS = 120_000;
 const RELOGIN_HINT = 'BLUETTI login is no longer valid. Please log in again in the adapter settings.';
 
 const NO_FORECAST: RuntimeForecast = { remainingMinutes: null, warning: false };
+
+const SCHEDULE_HINT =
+	'BLUETTI gives no remaining runtime and no runtime warning: the device is not in standard UPS mode and may ' +
+	'discharge on a schedule. Enter the discharge schedule in the adapter settings.';
 
 class Bluetti extends utils.Adapter {
 	private oauthFlow?: BluettiOAuthFlow;
@@ -173,7 +178,7 @@ class Bluetti extends utils.Adapter {
 
 		// One forecaster per poll loop, so no load history or warning survives a restart.
 		// Clear the states right away: values of an earlier run are outdated.
-		const forecaster = new BluettiRuntimeForecaster();
+		const forecaster = new BluettiRuntimeForecaster(this.readDischargeSchedule());
 		await this.writeRuntimeStates(NO_FORECAST);
 
 		// Constructing the token provider parses the persisted OAuth token, which throws
@@ -223,6 +228,7 @@ class Bluetti extends utils.Adapter {
 		const policy = new BluettiPollingPolicy({ basePollIntervalMs: pollIntervalMs });
 		// One re-login warning per auth failure phase.
 		let reloginWarned = false;
+		let scheduleHintLogged = false;
 
 		this.pollRunner = new BluettiPollRunner<ioBroker.Timeout | undefined>({
 			policy,
@@ -247,6 +253,10 @@ class Bluetti extends utils.Adapter {
 				await this.setState('status.lastUpdate', new Date().toISOString(), true);
 				await this.setState('status.lastError', '', true);
 				await this.writeRuntimeForecast(forecaster, this.freshSnapshot);
+				if (forecaster.scheduleMissing && !scheduleHintLogged) {
+					scheduleHintLogged = true;
+					this.log.info(SCHEDULE_HINT);
+				}
 				await this.writeHealth(policy.health());
 			},
 			onFailure: async (kind, error) => {
@@ -329,6 +339,17 @@ class Bluetti extends utils.Adapter {
 			return null;
 		}
 		return model.val.trim() || null;
+	}
+
+	// An unusable entry counts as none; it must never keep the adapter from polling.
+	private readDischargeSchedule(): DischargeSchedule | null {
+		const { dischargeStart, dischargeEnd, dischargeMinSoc } = this.config;
+		try {
+			return parseDischargeSchedule(dischargeStart, dischargeEnd, dischargeMinSoc);
+		} catch (error) {
+			this.log.warn(`BLUETTI discharge schedule ignored: ${extractSafeErrorMessage(error)}`);
+			return null;
+		}
 	}
 
 	// Feeds one finished poll into the forecast (null: failed or held) and writes the

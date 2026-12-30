@@ -6,5 +6,10 @@
 	"authenticateWithBluetti": "通过 BLUETTI 进行身份验证",
 	"deviceSelection": "BLUETTI 设备",
 	"deviceSelectionHelp": "选择要轮询的设备。需要事先进行身份验证。",
-	"deviceSelectionHint": "请先进行身份验证以加载设备列表。"
+	"deviceSelectionHint": "请先进行身份验证以加载设备列表。",
+	"dischargeHint": "仅当电源站按计划放电时填写。请照搬 BLUETTI 应用中的数值。没有计划时请将时间留空。",
+	"dischargeStart": "计划放电：开始",
+	"dischargeEnd": "计划放电：结束",
+	"dischargeTimeHelp": "HH:MM，ioBroker 主机的本地时间",
+	"dischargeMinSoc": "计划放电：电量下限 (%)"
 }
