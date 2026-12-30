@@ -9,8 +9,15 @@ import { ConfigError } from './ops-config.mjs';
 
 const SID = 4711;
 
-// Fake-Server: antwortet auf getUserPermissions und cmdExec; fremde Sessions stören den Ablauf.
-function socketClass({ execute = true, code = 0, stdout = '1.0.2', accept = [null] } = {}) {
+// Fake-Server: antwortet auf getUserPermissions, getObject, setObject und cmdExec; fremde Sessions stören den Ablauf.
+function socketClass({
+	execute = true,
+	code = 0,
+	stdout = '1.0.2',
+	accept = [null],
+	object = { common: {}, native: {} },
+	objectError = null,
+} = {}) {
 	return class FakeWebSocket extends EventTarget {
 		static last;
 		constructor(url) {
@@ -33,7 +40,19 @@ function socketClass({ execute = true, code = 0, stdout = '1.0.2', accept = [nul
 			const [, id, command, args] = frame;
 			if (command === 'getUserPermissions') {
 				this.emit([3, id, command, [null, { other: { execute } }]]);
+			} else if (command === 'getObject') {
+				this.emit([3, id, command, [objectError, object]]);
+			} else if (command === 'setObject') {
+				if (objectError === null) {
+					Object.assign(object, args[1]);
+				}
+				this.emit([3, id, command, [objectError, { id: args[0] }]]);
 			} else if (command === 'cmdExec') {
+				const [, version] = String(args[2]).split('@');
+				if (version) {
+					object.common.installedVersion = version;
+					object.native = { forecast: false, ...object.native };
+				}
 				const sid = args[1];
 				this.emit([3, id, command, accept]);
 				if (accept[0] !== null) {
@@ -196,7 +215,7 @@ describe('Kein Leck (D9)', () => {
 	});
 	afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-	async function run(fetchFn, WebSocketImpl) {
+	async function run(fetchFn, WebSocketImpl, deps = {}) {
 		const lines = [];
 		const code = await runOps({
 			command: 'deploy',
@@ -209,6 +228,7 @@ describe('Kein Leck (D9)', () => {
 				readInstance: async () => ({ installedVersion: '1.0.2', telemetryFresh: false }),
 				connectAdmin: config => openAdmin(config, { fetchFn, WebSocketImpl }),
 				health: async () => 0,
+				...deps,
 			},
 		});
 		let state = '';
@@ -233,6 +253,38 @@ describe('Kein Leck (D9)', () => {
 		for (const marker of [...Object.values(MARKER), 'wss://']) {
 			assert.ok(!result.text.includes(marker), `${marker} geleakt`);
 		}
+	});
+
+	it('Auto-Rollback über den WebSocket: Einstellungen zurück, kein Marker in Ausgabe oder Zustandsdatei', async () => {
+		const id = 'system.adapter.bluetti.0';
+		const native = { oauthClientSecret: 'MARKER-CLIENT-4', pollInterval: 300 };
+		const object = { common: { installedVersion: '1.0.2' }, native: { ...native } };
+		const WebSocketImpl = socketClass({ object });
+		let t = Date.parse('2026-12-11T12:00:00Z');
+		const result = await run(async () => Response.json({ access_token: MARKER.jwt }), WebSocketImpl, {
+			health: async version => (version === '1.0.1' ? 1 : 0),
+			now: () => t,
+			sleep: async ms => {
+				t += ms;
+			},
+		});
+		assert.equal(result.code, 1);
+		assert.deepEqual(object, { common: { installedVersion: '1.0.2' }, native });
+		const frames = command => WebSocketImpl.last.sent.filter(f => f[2] === command).map(f => f[3]);
+		assert.deepEqual(frames('getObject'), [[id], [id]]);
+		assert.deepEqual(frames('setObject'), [[id, { common: { installedVersion: '1.0.2' }, native }]]);
+		for (const marker of [...Object.values(MARKER), native.oauthClientSecret]) {
+			assert.ok(!result.text.includes(marker), `${marker} geleakt`);
+		}
+
+		// Der Fehlertext des Servers kann Werte spiegeln und bleibt draußen.
+		const admin = await connectAdmin({
+			...credentials,
+			fetchFn: okFetch,
+			WebSocketImpl: socketClass({ objectError: `abgelehnt: ${native.oauthClientSecret}` }),
+		});
+		await assert.rejects(admin.getObject(id), { constructor: AdminError, message: 'getObject abgelehnt' });
+		await assert.rejects(admin.setObject(id, object), { constructor: AdminError, message: 'setObject abgelehnt' });
 	});
 
 	it('Login-Fehler: Exit 2 ohne Marker', async () => {

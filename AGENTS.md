@@ -88,8 +88,29 @@ Zustandsdatei (`BLUETTI_STATE_FILE`, JSON, schreiben `deploy` und `rollback`; `h
 eine fehlende Datei ist kein Fehler):
 
 ```
-{"current": "<x.y.z>", "previous": "<x.y.z>", "deployed_at": "<ISO-UTC>|null", "baseline": {"telemetryFresh": true, "at": "<ISO-UTC>"}, "last_action": {"kind": "deploy|rollback", "target": "<x.y.z>", "at": "<ISO-UTC>", "result": "running|ok|rolled_back|failed"}}
+{"current": "<x.y.z>", "previous": "<x.y.z>", "previous_config": "<dateiname>|null", "deployed_at": "<ISO-UTC>|null", "baseline": {"telemetryFresh": true, "at": "<ISO-UTC>"}, "last_action": {"kind": "deploy|rollback", "target": "<x.y.z>", "at": "<ISO-UTC>", "result": "running|ok|rolled_back|failed"}}
 ```
+
+`previous_config` ist der Dateiname der Sicherung, deren Einstellungen zu `previous` gehören, sonst `null`.
+Werte aus den Einstellungen stehen nie in der Zustandsdatei.
+
+## Sicherung der Einstellungen
+`deploy` und `rollback` sichern vor jeder Änderung `native` von `system.adapter.bluetti.0`. Gelesen und
+geschrieben wird nur über den Admin-Zugang (`getObject`, `setObject`): Die Simple API lässt die Felder aus
+`protectedNative` weg, darunter `oauthClientSecret`.
+
+- Ablage: Verzeichnis `config-snapshots` neben der Zustandsdatei, Modus 700.
+- Je Sicherung eine neue Datei `<version>-<ISO-UTC, ':' und '.' durch '-' ersetzt>.json` (z. B.
+  `1.1.2-2026-12-30T22-10-00-000Z.json`), Modus 600; eine vorhandene Datei wird nie überschrieben.
+- Format: `{"instance": "system.adapter.bluetti.0", "version": "<x.y.z>", "at": "<ISO-UTC>", "native": {…}}`
+- Zurückgespielt wird nach dem erfolgreichen `cmdExit` und vor dem Tausch von `current`/`previous`: `native`
+  wird vollständig ersetzt (`setObject`), davor steht die Zeile
+  `MUTATION <iso> setObject system.adapter.bluetti.0 (native aus <dateiname>)`. Ist `native` schon gleich, wird
+  nichts geschrieben, weil jedes Schreiben die Instanz neu startet.
+
+**Die Sicherung enthält Zugangsdaten** (das Secret verschlüsselt wie in ioBroker). Sie gehört nie in Repo, Log
+oder Ticket. Alte Dateien löscht man von Hand, nie die in `previous_config` genannte. Fehlt diese Datei, bricht
+`rollback` ab; wer ohne sie zurückrollen will, setzt `previous_config` auf `null`.
 
 ## deploy, rollback, admin-probe
 ```
@@ -127,22 +148,38 @@ Reihenfolge:
    sonst Exit 2 (bis hierhin kein Admin-Kontakt).
 2. Vorher-Stand über die Simple API: `installedVersion` (wird `previous`) und `telemetryFresh` (Baseline).
 3. Login, WebSocket, `getUserPermissions`; `other.execute` muss `true` sein, sonst Exit 2 ohne Mutation.
-4. Zustandsdatei schreiben (`previous` = `current` = vorherige Version, `last_action` = `running`), atomar, Modus 600.
-5. Zeile `MUTATION <iso> url iobroker.bluetti@<version>`, dann `cmdExec` (Timeout 600 s bis `cmdExit`).
-6. Bei `cmdExit` 0: `current` und `deployed_at` setzen, `health` auf die Version alle 15 s, höchstens 300 s.
-   Erstes Grün: `result` = `ok`, `deploy: ok <vorher> -> <version>`, Exit 0.
-7. Install-Fehler, Timeout oder `health` nach 300 s rot: Zeile `AUTO-ROLLBACK <iso>`, Rollback auf `previous`
-   (wie `rollback`). Grün: `result` = `rolled_back`, Exit 1. Gescheitert: Exit 3.
+4. Einstellungen unter der vorherigen Version sichern (siehe oben); eine Logzeile nennt den Dateinamen. Scheitert
+   Lesen oder Schreiben oder fehlt `native`: Exit 2 ohne Installation, Zustandsdatei unverändert.
+5. Zustandsdatei schreiben (`previous` = `current` = vorherige Version, `previous_config` = Sicherung aus 4,
+   `last_action` = `running`), atomar, Modus 600.
+6. Zeile `MUTATION <iso> url iobroker.bluetti@<version>`, dann `cmdExec` (Timeout 600 s bis `cmdExit`).
+7. Bei `cmdExit` 0: `current` und `deployed_at` setzen, `health` auf die Version alle 15 s, höchstens 300 s.
+   Erstes Grün: `result` = `ok`, `deploy: ok <vorher> -> <version>`, Exit 0. Nach vorn wird nichts zurückgespielt,
+   die Einstellungen bleiben, wie sie sind.
+8. Install-Fehler, Timeout oder `health` nach 300 s rot: Zeile `AUTO-ROLLBACK <iso>`, Rollback auf `previous`.
+   Er spielt die Sicherung aus 4 zurück, sichert vorher nichts und setzt nach dem Tausch `previous_config` auf
+   `null`. Grün: `result` = `rolled_back`, Exit 1. Gescheitert: Exit 3.
 
 `deploy` auf die bereits installierte Version ist erlaubt. Installiert wird immer mit `url iobroker.bluetti@<version>`
 (npm-Installation genau dieser Version, Upload, Objekt-Upgrade), nie mit `upgrade` oder `install`.
 
-**`rollback`** braucht eine Zustandsdatei mit `previous` und `current` (sonst Exit 2), prüft wie `deploy` Login und
-`execute` und installiert `previous`. Dann tauschen `current` und `previous`, `deployed_at` wird gesetzt und
-`health` wie oben abgewartet: grün `rollback: ok`, Exit 0. Bei Install-Fehler oder rotem `health` steht `result` auf
-`failed`, die Zeile `ROLLBACK FEHLGESCHLAGEN – keine weiteren Versuche` erscheint und der Exit-Code ist 3. Es folgt
-kein weiterer Installationsversuch. Weil `rollback` tauscht, installiert ein zweiter Aufruf direkt danach die
-Version wieder, von der zurückgerollt wurde.
+**`rollback`** braucht eine Zustandsdatei mit `previous` und `current` (sonst Exit 2). Reihenfolge:
+
+1. Die in `previous_config` genannte Sicherung laden, noch vor dem Admin-Kontakt. Fehlt die Datei, ist sie kein
+   gültiges JSON oder ist `native` kein Objekt: Exit 2 ohne Änderung. Ohne `previous_config` (bzw. `null`) bleiben
+   die Einstellungen unverändert, eine Logzeile sagt das.
+2. Login und `execute` wie bei `deploy`.
+3. Die aktuellen Einstellungen unter `current` sichern. Scheitert das: Exit 2 ohne Änderung.
+4. `previous` installieren, die Sicherung aus 1 zurückspielen, dann `current` und `previous` tauschen.
+   `previous_config` zeigt danach auf die Sicherung aus 3, `deployed_at` wird gesetzt.
+5. `health` wie oben abwarten: grün `rollback: ok`, Exit 0.
+
+Bei Install-Fehler, gescheitertem Zurückspielen oder rotem `health` steht `result` auf `failed`, die Zeile
+`ROLLBACK FEHLGESCHLAGEN – keine weiteren Versuche` erscheint und der Exit-Code ist 3; das gilt auch für den
+Auto-Rollback. Es folgt kein weiterer Versuch. Scheitert das Zurückspielen, nennt eine Logzeile Grund und Pfad der
+Sicherung, und `current`, `previous` und `previous_config` bleiben ungetauscht: Ein erneutes `./project rollback`
+installiert und spielt noch einmal zurück. Weil ein erfolgreicher `rollback` tauscht, bringt ein zweiter Aufruf
+direkt danach die Version samt ihren Einstellungen wieder, von der zurückgerollt wurde.
 
 **`admin-probe`** ist rein lesend: Login, WebSocket, `getUserPermissions`, `cmdExec version bluetti`. Ausgabe
 `execute: <bool>` und `installed: <version>`; Exit 0 nur bei `execute` true und `cmdExit` 0, sonst 1
@@ -227,7 +264,10 @@ Revert-PR über das Gate.
 - Beobachtungsfenster nach Deploy: 15 min.
 - Snapshot-Regel: Ändert eine Änderung `native`, `instanceObjects` oder `objects` in
   `io-package.json`, braucht `deploy` vorher einen Config-Snapshot der Instanz, den
-  `rollback` zurückspielt. Solange das fehlt, ist eine solche Änderung ein Go-Fall.
+  `rollback` zurückspielt. Die Regel ist erfüllt (siehe „Sicherung der Einstellungen“);
+  eine solche Änderung ist wegen des Snapshots kein Go-Fall mehr. Gesichert und zurückgespielt
+  wird `native`. Neu angelegte Objekte bleiben nach `rollback` stehen; der Plan des Features
+  nennt, wer sie löscht.
 
 ## Bei roter CI
 Nicht mergen erzwingen. Logs holen (`gh pr checks`, `gh run view`), Ursache an der
