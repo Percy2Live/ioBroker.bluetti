@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,13 @@ import { saveState } from './ops-config.mjs';
 const START = Date.parse('2026-12-11T12:00:00Z');
 const PROJECT = fileURLToPath(new URL('../../project', import.meta.url));
 const INSTALL = version => `url iobroker.bluetti@${version}`;
+const OBJECT_ID = 'system.adapter.bluetti.0';
+const MARKER = 'MARKER-CLIENT-SECRET';
+// Instanzobjekt, wie es der Admin liefert.
+const fakeInstance = (version = '1.0.2') => ({
+	common: { installedVersion: version },
+	native: { oauthClientSecret: MARKER, pollInterval: 300 },
+});
 
 let dir;
 let opsEnv;
@@ -41,6 +48,13 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'));
+const snapshotDir = () => join(dir, 'state', 'config-snapshots');
+const snapshots = () =>
+	(existsSync(snapshotDir()) ? readdirSync(snapshotDir()) : []).map(name => ({
+		name,
+		mode: statSync(join(snapshotDir(), name)).mode & 0o777,
+		...JSON.parse(readFileSync(join(snapshotDir(), name), 'utf8')),
+	}));
 
 // Fake-Instanz: exec installiert bei Exit 0 die Version; health ist grün, wenn sie installiert und nicht kaputt ist.
 function harness({
@@ -57,10 +71,16 @@ function harness({
 	refs = {},
 	versions = {},
 	changed = [],
+	start = START,
+	instance = fakeInstance(installed),
+	adds = {},
+	getError,
+	setErrors = [],
 } = {}) {
-	let t = START;
+	let t = start;
 	const calls = [];
 	const stateAtExec = [];
+	const snapshotsAtExec = [];
 	const lines = [];
 	const stdout = [];
 	const gitCalls = [];
@@ -70,21 +90,40 @@ function harness({
 		}
 		return refs[ref];
 	};
-	const instance = { version: installed };
 	let polls = 0;
 	const admin = {
 		permissions: async () => (calls.push('permissions'), { execute }),
 		exec: async cmd => {
 			calls.push(cmd);
 			stateAtExec.push(existsSync(stateFile) ? readState() : null);
+			snapshotsAtExec.push(snapshots());
 			const code = execCodes.shift() ?? 0;
 			if (code === 'throw') {
 				throw new AdminError('Admin-Verbindung geschlossen');
 			}
 			if (code === 0 && cmd.startsWith('url ')) {
-				instance.version = cmd.split('@')[1];
+				instance.common.installedVersion = cmd.split('@')[1];
+				// Wie der js-controller: fehlende Felder ergänzen, vorhandene behalten.
+				instance.native = { ...adds, ...instance.native };
 			}
 			return { code, out: cmd === 'version bluetti' ? ' 1.0.2\n' : '' };
+		},
+		getObject: async id => {
+			calls.push('getObject');
+			assert.equal(id, OBJECT_ID);
+			if (getError) {
+				throw getError;
+			}
+			return structuredClone(instance);
+		},
+		setObject: async (id, obj) => {
+			calls.push('setObject');
+			assert.equal(id, OBJECT_ID);
+			const error = setErrors.shift();
+			if (error) {
+				throw error;
+			}
+			Object.assign(instance, structuredClone(obj));
 		},
 		close: () => calls.push('close'),
 	};
@@ -103,7 +142,8 @@ function harness({
 		},
 		health: async v => {
 			calls.push(`health ${v}`);
-			const green = instance.version === v && !broken.includes(v) && (v !== args[0] || ++polls > redPolls);
+			const installedNow = instance.common.installedVersion;
+			const green = installedNow === v && !broken.includes(v) && (v !== args[0] || ++polls > redPolls);
 			return green ? 0 : 1;
 		},
 		sleep: async ms => {
@@ -142,10 +182,11 @@ function harness({
 		run,
 		calls,
 		stateAtExec,
+		snapshotsAtExec,
 		lines,
 		stdout,
 		gitCalls,
-		elapsed: () => t - START,
+		elapsed: () => t - start,
 		execCalls: () => calls.filter(c => c.startsWith('url ') || c === 'version bluetti'),
 	};
 }
@@ -160,6 +201,7 @@ describe('deploy', () => {
 			'readInstance',
 			'connect',
 			'permissions',
+			'getObject',
 			INSTALL('1.0.1'),
 			'health 1.0.1',
 			'close',
@@ -295,6 +337,7 @@ describe('deploy mit Feature-Tag', () => {
 			'readInstance',
 			'connect',
 			'permissions',
+			'getObject',
 			INSTALL('1.1.1'),
 			'health 1.1.1',
 			'close',
@@ -402,7 +445,7 @@ describe('rollback', () => {
 		const h = harness({ command: 'rollback', args: [], installed: '1.0.1' });
 		const { code, text } = await h.run();
 		assert.equal(code, 0);
-		assert.deepEqual(h.calls, ['connect', 'permissions', INSTALL('1.0.2'), 'health 1.0.2', 'close']);
+		assert.deepEqual(h.calls, ['connect', 'permissions', 'getObject', INSTALL('1.0.2'), 'health 1.0.2', 'close']);
 		assert.equal(h.stateAtExec[0].last_action.result, 'running');
 		const state = readState();
 		assert.deepEqual([state.current, state.previous], ['1.0.2', '1.0.1']);
@@ -421,7 +464,7 @@ describe('rollback', () => {
 	});
 
 	it('Install-Fehler oder rotes health - Exit 3 ohne weiteren Versuch', async () => {
-		for (const options of [{ execCodes: [1] }, { broken: ['1.0.2'] }]) {
+		for (const options of [{ execCodes: [1] }, { broken: ['1.0.2'], start: START + 60_000 }]) {
 			saveState(stateFile, stateBefore);
 			const h = harness({ command: 'rollback', args: [], installed: '1.0.1', ...options });
 			const { code, text } = await h.run();
@@ -430,6 +473,156 @@ describe('rollback', () => {
 			assert.match(text, /ROLLBACK FEHLGESCHLAGEN – keine weiteren Versuche/);
 			assert.equal(readState().last_action.result, 'failed');
 		}
+	});
+});
+
+describe('Sicherung der Einstellungen', () => {
+	const old = fakeInstance().native;
+	const assertNoMarker = text => assert.ok(!`${text}${readFileSync(stateFile, 'utf8')}`.includes(MARKER));
+
+	// deploy, danach trägt der Nutzer Werte ein. Jeder weitere Lauf braucht eine eigene Startzeit (Dateiname).
+	async function deployThenEdit() {
+		const instance = fakeInstance();
+		const deployed = harness({ instance });
+		assert.equal((await deployed.run()).code, 0);
+		instance.native = { ...instance.native, pollInterval: 900, forecast: true };
+		const edited = structuredClone(instance.native);
+		const rollback = async (minute, options) => {
+			const h = harness({ command: 'rollback', args: [], instance, start: START + minute * 60_000, ...options });
+			return { ...(await h.run()), h };
+		};
+		return { instance, edited, deployed, rollback };
+	}
+
+	it('sichert die Einstellungen vor der Installation', async () => {
+		const h = harness({ adds: { forecast: false } });
+		const { code, text } = await h.run();
+		assert.equal(code, 0);
+		assert.equal(h.snapshotsAtExec[0].length, 1);
+		const [{ name, ...content }] = h.snapshotsAtExec[0];
+		assert.equal(name, '1.0.2-2026-12-11T12-00-00-000Z.json');
+		assert.deepEqual(content, {
+			mode: 0o600,
+			instance: OBJECT_ID,
+			version: '1.0.2',
+			at: new Date(START).toISOString(),
+			native: old,
+		});
+		assert.equal(statSync(snapshotDir()).mode & 0o777, 0o700);
+		assert.equal(h.stateAtExec[0].previous_config, name);
+		assert.ok(text.includes(name));
+		assert.ok(!h.calls.includes('setObject'));
+		assertNoMarker(text);
+	});
+
+	it('bricht ohne Installation ab, wenn die Sicherung scheitert', async () => {
+		for (const [options, message, prepare] of [
+			[{ getError: new AdminError('getObject abgelehnt') }, /getObject abgelehnt/],
+			[{ instance: { common: {} } }, /ohne Objekt "native"/],
+			[{}, /Sicherung nicht schreibbar: .*config-snapshots.*\(EEXIST\)/, () => writeFileSync(snapshotDir(), '')],
+		]) {
+			saveState(stateFile, { current: '1.0.2', previous: '1.0.0', deployed_at: null });
+			const before = readFileSync(stateFile, 'utf8');
+			prepare?.();
+			const h = harness(options);
+			const { code, text } = await h.run();
+			assert.equal(code, 2);
+			assert.match(text, message);
+			assert.equal(h.execCalls().length, 0);
+			assert.equal(readFileSync(stateFile, 'utf8'), before);
+			assert.equal(h.calls.at(-1), 'close');
+		}
+	});
+
+	it('rollback stellt die alten Einstellungen wieder her', async () => {
+		const { instance, edited, rollback } = await deployThenEdit();
+		const first = await rollback(1);
+		assert.equal(first.code, 0);
+		assert.deepEqual(instance.native, old);
+		assert.equal(instance.common.installedVersion, '1.0.2');
+		assert.ok(first.h.calls.indexOf('setObject') < first.h.calls.indexOf('health 1.0.2'));
+		assert.match(
+			first.text,
+			/^MUTATION \S+ setObject system\.adapter\.bluetti\.0 \(native aus 1\.0\.2-\S+\.json\)$/m,
+		);
+		assertNoMarker(first.text);
+
+		const second = await rollback(2);
+		assert.equal(second.code, 0);
+		assert.deepEqual(instance.native, edited);
+		assert.equal(instance.common.installedVersion, '1.0.1');
+		assertNoMarker(second.text);
+	});
+
+	it('Auto-Rollback stellt die alten Einstellungen wieder her', async () => {
+		for (const [hour, adds, writes] of [
+			[0, { forecast: false }, 1],
+			[1, {}, 0],
+		]) {
+			const instance = fakeInstance();
+			const h = harness({ instance, adds, broken: ['1.0.1'], start: START + hour * 3_600_000 });
+			const { code, text } = await h.run();
+			assert.equal(code, 1);
+			assert.deepEqual(instance.native, old);
+			assert.equal(h.calls.filter(c => c === 'setObject').length, writes);
+			assert.equal(readState().previous_config, null);
+			assertNoMarker(text);
+		}
+	});
+
+	it('rollback ohne Sicherung lässt die Einstellungen unverändert', async () => {
+		const stateBefore = { current: '1.0.1', previous: '1.0.2', deployed_at: null };
+		saveState(stateFile, stateBefore);
+		const h = harness({ command: 'rollback', args: [], installed: '1.0.1' });
+		const { code, text } = await h.run();
+		assert.equal(code, 0);
+		assert.ok(!h.calls.includes('setObject'));
+		assert.match(text, /Keine gesicherten Einstellungen für 1\.0\.2, Einstellungen bleiben unverändert$/m);
+
+		const file = join(snapshotDir(), 'kaputt.json');
+		for (const [content, message] of [
+			[null, /ENOENT/],
+			[`{"native": {"oauthClientSecret": ${MARKER}`, /kein gültiges JSON/],
+			[`{"native": "${MARKER}"}`, /ohne Objekt "native"/],
+		]) {
+			saveState(stateFile, { ...stateBefore, previous_config: 'kaputt.json' });
+			if (content !== null) {
+				writeFileSync(file, content);
+			}
+			const broken = harness({ command: 'rollback', args: [] });
+			const result = await broken.run();
+			assert.equal(result.code, 2);
+			assert.match(result.text, message);
+			assert.ok(result.text.includes(file));
+			assert.deepEqual(broken.calls, []);
+			assertNoMarker(result.text);
+		}
+	});
+
+	it('gescheiterte Wiederherstellung endet mit Exit 3 und ist wiederholbar', async () => {
+		const { instance, deployed, rollback } = await deployThenEdit();
+		const before = readState();
+		const path = join(snapshotDir(), deployed.snapshotsAtExec[0][0].name);
+		const failed = await rollback(1, { setErrors: [new AdminError('setObject abgelehnt')] });
+		assert.equal(failed.code, 3);
+		assert.ok(failed.text.includes(`setObject abgelehnt; Sicherung: ${path}`));
+		const state = readState();
+		assert.equal(state.last_action.result, 'failed');
+		for (const key of ['current', 'previous', 'previous_config']) {
+			assert.equal(state[key], before[key], key);
+		}
+		assertNoMarker(failed.text);
+
+		assert.equal((await rollback(2)).code, 0);
+		assert.deepEqual(instance.native, old);
+
+		// Derselbe Weg im Auto-Rollback.
+		const setErrors = [new AdminError('setObject: Timeout')];
+		const auto = harness({ adds: { forecast: false }, broken: ['1.0.1'], setErrors, start: START + 180_000 });
+		assert.equal((await auto.run()).code, 3);
+		assert.equal(auto.execCalls().length, 2);
+		assert.equal(readState().last_action.result, 'failed');
+		assert.equal(readState().previous_config, auto.stateAtExec[0].previous_config);
 	});
 });
 

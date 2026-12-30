@@ -4,12 +4,24 @@
 // 3 Rollback gescheitert.
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { ApiError, INSTANCE, get, runHealth } from './health.mjs';
 import { AdminError, openAdmin } from './iob-admin.mjs';
-import { ConfigError, loadOpsEnv, loadState, opsEnvPath, requireKeys, saveState } from './ops-config.mjs';
+import {
+	ConfigError,
+	isObject,
+	loadOpsEnv,
+	loadSnapshot,
+	loadState,
+	opsEnvPath,
+	requireKeys,
+	saveSnapshot,
+	saveState,
+	snapshotPath,
+} from './ops-config.mjs';
 
 const PACKAGE = 'iobroker.bluetti';
+const INSTANCE_OBJECT = `system.adapter.${INSTANCE}`;
 const VERSION_FORMAT = /^\d+\.\d+\.\d+$/;
 const TAG_FORMAT = /^[A-Za-z0-9][A-Za-z0-9._-]*-v[1-9]\d*$/;
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -48,7 +60,7 @@ async function git(args) {
 async function readInstance(config) {
 	const baseUrl = `http://${config.IOB_HOST}:${config.IOB_SIMPLE_API_PORT}`;
 	try {
-		const adapter = await get(baseUrl, `system.adapter.${INSTANCE}`);
+		const adapter = await get(baseUrl, INSTANCE_OBJECT);
 		const telemetry = await get(baseUrl, `${INSTANCE}.health.telemetryFresh`);
 		return { installedVersion: adapter?.common?.installedVersion, telemetryFresh: telemetry?.val === true };
 	} catch (e) {
@@ -106,7 +118,39 @@ export async function runOps({
 		}
 	}
 
-	// Installiert genau <target>; afterInstall läuft nach cmdExit 0. True, wenn danach health grün wird.
+	// Sichert native der Instanz unter <version>. Nur über den Admin: die Simple API lässt protectedNative weg.
+	async function backup(admin, version) {
+		const native = (await admin.getObject(INSTANCE_OBJECT))?.native;
+		if (!isObject(native)) {
+			throw new ConfigError(`${INSTANCE_OBJECT} ohne Objekt "native"`);
+		}
+		const snapshot = { instance: INSTANCE_OBJECT, version, at: iso(), native };
+		const name = saveSnapshot(config.BLUETTI_STATE_FILE, snapshot);
+		log(`Einstellungen von ${version} gesichert: ${name}`);
+		return { name, native };
+	}
+
+	// Ersetzt native vollständig. Schreibt nur bei Abweichung, weil jedes Schreiben die Instanz neu startet.
+	async function restore(admin, { name, native }) {
+		try {
+			// Frisch lesen: die Installation hat common und die Definitionen geändert.
+			const object = await admin.getObject(INSTANCE_OBJECT);
+			if (!isObject(object)) {
+				throw new Error(`${INSTANCE_OBJECT} nicht gefunden`);
+			}
+			if (!isDeepStrictEqual(object.native, native)) {
+				out(`MUTATION ${iso()} setObject ${INSTANCE_OBJECT} (native aus ${name})`);
+				await admin.setObject(INSTANCE_OBJECT, { ...object, native });
+			}
+			return true;
+		} catch (e) {
+			const path = snapshotPath(config.BLUETTI_STATE_FILE, name);
+			log(`Einstellungen nicht zurückgespielt: ${e.message}; Sicherung: ${path}`);
+			return false;
+		}
+	}
+
+	// Installiert genau <target>; afterInstall läuft nach cmdExit 0, false bricht ab. True, wenn danach health grün wird.
 	async function install(admin, target, afterInstall) {
 		const cmd = `url ${PACKAGE}@${target}`;
 		out(`MUTATION ${iso()} ${cmd}`);
@@ -121,7 +165,9 @@ export async function runOps({
 			log(`Installation fehlgeschlagen (Exit ${res.code})`);
 			return false;
 		}
-		afterInstall();
+		if ((await afterInstall()) === false) {
+			return false;
+		}
 		const green = await waitHealthy(target);
 		if (!green) {
 			log(`health nach ${HEALTH_TIMEOUT_MS / 1000} s weiter rot`);
@@ -129,12 +175,16 @@ export async function runOps({
 		return green;
 	}
 
-	// Rollback auf state.previous; tauscht current und previous.
-	function installPrevious(admin) {
+	// Rollback auf state.previous; spielt erst die Sicherung zurück, dann tauscht er current und previous.
+	function installPrevious(admin, snapshot, previousConfig) {
 		const target = state.previous;
-		return install(admin, target, () => {
+		return install(admin, target, async () => {
+			if (snapshot && !(await restore(admin, snapshot))) {
+				return false;
+			}
 			state.previous = state.current;
 			state.current = target;
+			state.previous_config = previousConfig;
 			state.deployed_at = iso();
 			save();
 		});
@@ -240,9 +290,11 @@ export async function runOps({
 		const old = loadState(config.BLUETTI_STATE_FILE);
 		const admin = await connectWithExecute();
 		try {
+			const snapshot = await backup(admin, previous);
 			state = {
 				current: previous,
 				previous,
+				previous_config: snapshot.name,
 				deployed_at: old?.deployed_at ?? null,
 				baseline: { telemetryFresh: before.telemetryFresh, at: iso() },
 				last_action: { kind: 'deploy', target: version, at: iso(), result: 'running' },
@@ -259,7 +311,7 @@ export async function runOps({
 				return 0;
 			}
 			out(`AUTO-ROLLBACK ${iso()}`);
-			if (await installPrevious(admin)) {
+			if (await installPrevious(admin, snapshot, null)) {
 				conclude('rolled_back');
 				out(`deploy: FAIL zurückgerollt auf ${previous}`);
 				return 1;
@@ -280,12 +332,21 @@ export async function runOps({
 		if (!VERSION_FORMAT.test(state?.previous ?? '') || !VERSION_FORMAT.test(state?.current ?? '')) {
 			throw new ConfigError(`Zustandsdatei ohne gültiges "previous"/"current": ${config.BLUETTI_STATE_FILE}`);
 		}
+		// Vor dem Admin-Kontakt laden: eine unlesbare Sicherung bricht ohne Änderung ab.
+		let snapshot = null;
+		const name = state.previous_config ?? null;
+		if (name === null) {
+			log(`Keine gesicherten Einstellungen für ${state.previous}, Einstellungen bleiben unverändert`);
+		} else {
+			snapshot = { name, native: loadSnapshot(config.BLUETTI_STATE_FILE, name) };
+		}
 		const admin = await connectWithExecute();
 		try {
 			const from = state.current;
+			const current = await backup(admin, from);
 			state.last_action = { kind: 'rollback', target: state.previous, at: iso(), result: 'running' };
 			save();
-			if (await installPrevious(admin)) {
+			if (await installPrevious(admin, snapshot, current.name)) {
 				conclude('ok');
 				out(`rollback: ok ${from} -> ${state.current}`);
 				return 0;

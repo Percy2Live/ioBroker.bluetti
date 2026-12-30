@@ -1,4 +1,4 @@
-// Admin-Zugang zur ioBroker-Instanz: OAuth-Login, WebSocket und cmdExec der ioBroker-CLI.
+// Admin-Zugang zur ioBroker-Instanz: OAuth-Login, WebSocket, cmdExec der ioBroker-CLI und Objektzugriff.
 // Benutzername, Passwort, Token und die WebSocket-URL (enthält den Token) erscheinen nie in Meldungen.
 import { readFileSync } from 'node:fs';
 import { ConfigError } from './ops-config.mjs';
@@ -70,7 +70,8 @@ export function processFrame(text, sessionId) {
 /**
  * Meldet sich an der Admin-Oberfläche an und öffnet die WebSocket-Verbindung.
  *
- * @returns {Promise<{permissions: Function, exec: Function, close: Function}>} Client für Berechtigungen und cmdExec
+ * @returns {Promise<{permissions: Function, getObject: Function, setObject: Function, exec: Function,
+ *   close: Function}>} Client für Berechtigungen, Objekte und cmdExec
  */
 export async function connectAdmin({
 	host,
@@ -183,7 +184,20 @@ export async function connectAdmin({
 		throw e;
 	}
 
+	// Antwort ist [fehler, ergebnis]; der Fehlertext des Servers kann Werte spiegeln und bleibt draußen.
+	const objectCall = async (command, args) => {
+		const [error, result] = await call(command, args);
+		if (error !== null && error !== undefined) {
+			throw new AdminError(`${command} abgelehnt`);
+		}
+		return result;
+	};
+
 	return {
+		getObject: id => objectCall('getObject', [id]),
+		async setObject(id, obj) {
+			await objectCall('setObject', [id, obj]);
+		},
 		async permissions() {
 			const args = await call('getUserPermissions', []);
 			return { execute: args[1]?.other?.execute === true };
