@@ -201,4 +201,4 @@ Older entries are kept in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
 MIT License — see the [LICENSE](LICENSE) file for the full license text.
 
-Copyright (c) 2026 Percy2Live <iobroker@own-automation.com>
+Copyright (c) 2026-2027 Percy2Live <iobroker@own-automation.com>
